@@ -58,6 +58,7 @@ export interface SnowReport {
 }
 
 export interface Operations {
+  verifiedBy?: 'resort' | 'user';
   status: 'open' | 'hold' | 'closed' | 'unknown';
   verifiedForDate: string | null;
   details: string;

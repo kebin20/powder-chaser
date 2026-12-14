@@ -10,12 +10,9 @@ export interface ResortDepth {
   status: 'checking' | 'unavailable' | 'reported' | 'past' | 'demo';
 }
 
-export function useResortDepth(
-  resort: Resort, tripDate: string, mode: DataMode, snapshot: WeatherSnapshot | null,
-  forecastView: boolean, refresh: number,
-): ResortDepth {
-  const enabled = forecastView && mode === 'live';
-  const [state, setState] = useState<{ payload: ResortReports | null; checked: boolean }>({
+export function useReports(mode: DataMode, refresh: number) {
+  const enabled = mode === 'live';
+  const [state, setState] = useState<{ payload: ResortReports | null; checked: boolean; failed?: boolean }>({
     payload: null, checked: false,
   });
 
@@ -30,7 +27,7 @@ export function useResortDepth(
         const payload = await loadResortReports({ signal: controller.signal });
         if (!controller.signal.aborted) setState({ payload, checked: true });
       } catch {
-        if (!controller.signal.aborted) setState(previous => ({ ...previous, checked: true }));
+        if (!controller.signal.aborted) setState(previous => ({ ...previous, checked: true, failed: true }));
       } finally {
         pending = false;
       }
@@ -50,11 +47,17 @@ export function useResortDepth(
     };
   }, [enabled, refresh]);
 
+  return state;
+}
+
+export function resortDepthFor(state: ReturnType<typeof useReports>,
+  resort: Resort, tripDate: string, mode: DataMode, snapshot: WeatherSnapshot | null): ResortDepth {
   if (mode === 'demo') {
     const report = snapshot?.report.fictional ? snapshot.report : null;
     return {
       valueCm: report?.depthCm ?? null,
-      station: report?.location ?? null, reportedAt: null, sourceUrl: null, status: 'demo',
+      station: report?.location ?? null, reportedAt: report?.updatedAt ?? null, sourceUrl: null,
+      status: report?.updatedAt && Date.now() - Date.parse(report.updatedAt) >= 86400000 ? 'past' : 'demo',
     };
   }
 

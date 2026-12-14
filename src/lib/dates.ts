@@ -29,7 +29,8 @@ export function addDays(date: string, count: number): string {
 }
 
 export function japanDate(now = new Date()): string {
-  return japanDateFormatter.format(now);
+  const parts = japanDateFormatter.formatToParts(now);
+  return ['year','month','day'].map(type => parts.find(part => part.type === type)!.value).join('-');
 }
 
 /** Both upcoming ski mornings fit the shared 38-hour provider response. */
@@ -70,4 +71,16 @@ export function overnightHourEnds(date: string): string[] {
 export function formatJapanTime(iso: string | null): string {
   if (!iso) return 'Not available';
   return `${timeFormatter.format(new Date(iso))} JST`;
+}
+
+export function isSkiMorning(now = new Date()) {
+  return (now.getUTCHours() + 9) % 24 < 11;
+}
+
+export function skiDates(now = new Date()): TripDate[] {
+  const dates = getTripDates(now);
+  if (!isSkiMorning(now)) return dates;
+  const date = japanDate(now);
+  return [{ id: date, date, label: 'Today', shortLabel: shortDateFormatter.format(now),
+    weekday: shortWeekdayFormatter.format(now) }, ...dates];
 }

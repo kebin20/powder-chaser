@@ -70,10 +70,11 @@ self.addEventListener('fetch', (event) => {
   if (request.method !== 'GET' || !isAppResource(url)) return;
 
   if (request.mode === 'navigate') {
+    if (url.pathname !== APP_URL.pathname && url.pathname !== new URL(INDEX_URL).pathname) return;
     event.respondWith((async () => {
       try {
         const response = await fetch(request);
-        if (response.ok) {
+        if (response.ok && response.headers.get('content-type')?.includes('text/html')) {
           await writeRuntimeCache(await openRuntimeCache(), INDEX_URL, response);
         }
         return response;

@@ -7,6 +7,11 @@ export const OFFICIAL_REPORT_SOURCES = Object.freeze({
     liftDataUrl: 'https://rusutsu.com/assets/partial/ajax/trail-and-lift/get-front.php',
     webcamUrl: 'https://rusutsu.com/en/live-mountain-cams/',
   }),
+  niseko: Object.freeze({
+    sourceName: 'Niseko Grand Hirafu',
+    sourceUrl: 'https://www.grand-hirafu.jp/snow/',
+    webcamUrl: 'https://www.grand-hirafu.jp/news/live_camera/',
+  }),
   madarao: Object.freeze({
     sourceName: 'Madarao Mountain Resort',
     sourceUrl: 'https://www.madarao.jp/ski',
@@ -41,8 +46,8 @@ function divByClass(html, className) {
 
 function definition(html, label) {
   const definitions = html.matchAll(/<dt\b[^>]*>([\s\S]*?)<\/dt>\s*<dd\b[^>]*>([\s\S]*?)<\/dd>/gi);
-  for (const match of definitions) if (text(match[1]) === label) return text(match[2]);
-  return null;
+  const matches = [...definitions].filter(match => text(match[1]) === label);
+  return matches.length === 1 ? text(matches[0][2]) : null;
 }
 
 function divContentsAt(html, start) {
@@ -96,18 +101,44 @@ export function parseRusutsuSnowReport(html) {
   const timestamp = date && jstTimestamp(date[3], date[2], date[1], date[4], date[5]);
   if (!timestamp) throw new Error('Rusutsu report timestamp is missing or invalid');
   // The board currently identifies West Mt. Do not silently reuse values if its station changes.
-  if (!/\bWest Mt\./.test(text(board))) throw new Error('Rusutsu weather station is unrecognized');
+  const west = [...board.matchAll(/<li\b[^>]*>\s*West Mt\.\s*<ul\b[^>]*>([\s\S]*?)<\/ul>/gi)];
+  if (west.length !== 1) throw new Error('Rusutsu weather station is unrecognized');
+  const station = west[0][1];
   return {
     ...report, ...timestamp, station: 'West Mt.',
-    snowfall24hCm: snowCm(definition(board, '24-hour Snowfall')),
-    depthCm: snowCm(definition(board, 'Snow Accumulation')),
+    snowfall24hCm: snowCm(definition(station, '24-hour Snowfall')?.replace(/^\+(?=\d)/, '') ?? null),
+    depthCm: snowCm(definition(station, 'Snow Accumulation')),
   };
+}
+
+export function parseNisekoSnowReport(html) {
+  const board = divByClass(html, 'p-information-ski__snow');
+  const date = board && /<time datetime="(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d)" data-snow-datetime>/.exec(board);
+  const timestamp = date && jstTimestamp(...date.slice(1));
+  if (!timestamp) throw new Error('Niseko snow timestamp is missing or invalid');
+  const values = new Map();
+  for (const match of board.matchAll(/<span\b[^>]*>(山頂|24時間降雪)<\/span>\s*<span\b[^>]*data-snow-cm="([^"]*)"[^>]*>([^<]*)<\/span>/g)) {
+    const [,label, raw, shown] = match;
+    if (values.has(label)) throw new Error('Ambiguous Niseko snow board');
+    values.set(label, snowCm(raw) === snowCm(shown) ? snowCm(raw) : null);
+  }
+  if (!values.has('山頂')) throw new Error('Niseko summit missing');
+  return { ...emptyOfficialReport('niseko'), ...timestamp, station: 'Grand Hirafu summit',
+    depthCm: values.get('山頂'), snowfall24hCm: values.get('24時間降雪') ?? null };
 }
 
 export function parseMadaraoSnowReport(html) {
   const report = emptyOfficialReport('madarao');
   const board = divByClass(html, 'bar-condition-inner');
   if (!board) throw new Error('Madarao snow board is missing');
+  const short = /^(\d{1,2})\/(\d{1,2}) (\d{1,2}):(\d{2})観測$/.exec(definition(board, '積雪・気象状況') ?? '');
+  if (short && jstTimestamp(2000, ...short.slice(1)) && text(board).includes('飯山市気象観測所（斑尾）')) {
+    // Preserve the source's original yearless stamp. Never assign the collection year.
+    return { ...report, station: 'Iiyama · Madarao', undated: {
+      label: short[0].replace('観測', ''), depthCm: snowCm(definition(board, '積雪')),
+      snowfall24hCm: snowCm(definition(board, '降雪（24H）')),
+    }};
+  }
   const date = /^(\d{4})-(\d{2})-(\d{2})\s+(\d{1,2}):(\d{2})\s*(am|pm)$/i.exec(definition(board, '本日のゲレンデ状況') ?? '');
   const hour12 = date && Number(date[4]);
   const hour24 = date && hour12 >= 1 && hour12 <= 12 ? (hour12 % 12) + (date[6].toLowerCase() === 'pm' ? 12 : 0) : NaN;
@@ -200,9 +231,15 @@ export function parseRusutsuLiftReport(payload) {
     : opened > 0 ? `${opened} of ${states.length} lifts reported operating. Terrain access still needs checking.`
       : status === 'hold' ? 'No lifts reported operating; one or more are on standby or temporarily suspended.'
         : `All ${states.length} lifts reported closed.`;
+  const terrainOpen = status === 'open' && ['west', 'east', 'isola'].every(zone => {
+    const runs = payload.trail?.[zone];
+    return Array.isArray(runs) && runs.length && runs.every(run => run?.stat === 'オープン');
+  });
   return {
+    ...(terrainOpen ? { terrainOpen: true } : {}),
     status, reportedAt: reportedAt.toISOString(),
     reportDate: new Date(reportedAt.getTime() + 9 * 3_600_000).toISOString().slice(0, 10),
-    details, sourceUrl: OFFICIAL_REPORT_SOURCES.rusutsu.operationsUrl,
+    details: terrainOpen ? 'All listed lifts and trails reported open.' : details,
+    sourceUrl: OFFICIAL_REPORT_SOURCES.rusutsu.operationsUrl,
   };
 }

@@ -69,7 +69,7 @@ export function evaluatePowder(
     ? snapshot.operations.status : 'unconfirmed';
   const access: PowderDecision['access'] = {
     status: accessStatus,
-    label: accessStatus === 'open' ? 'Confirmed open'
+    label: accessStatus === 'open' ? snapshot.operations.verifiedBy === 'user' ? 'Confirmed by you' : 'Confirmed open'
       : accessStatus === 'hold' ? 'Lifts on hold'
       : accessStatus === 'closed' ? 'Terrain closed' : 'Awaiting confirmation',
     reason: accessStatus === 'open' ? 'Relevant terrain is confirmed open for this date.'

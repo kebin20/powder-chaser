@@ -68,7 +68,7 @@ export function buildSnowDepthHistoryUrl(resort: Resort, elevation: Elevation, r
     latitude: String(resort.latitude), longitude: String(resort.longitude),
     start_date: windows[0].startDate,
     end_date: windows.at(-1)!.endDate < availableThrough ? windows.at(-1)!.endDate : availableThrough,
-    hourly: 'snow_depth', models: 'era5_land', timezone: 'Asia/Tokyo', cell_selection: 'land',
+    hourly: 'snow_depth', timeformat: 'unixtime', models: 'era5_land', timezone: 'Asia/Tokyo', cell_selection: 'land',
   });
   if (meters !== null) parameters.set('elevation', String(meters));
   return `https://archive-api.open-meteo.com/v1/archive?${parameters}`;
@@ -107,8 +107,12 @@ export function parseSnowDepthHistoryResponse(
   const byDate = new Map<string, number | null>();
   const duplicates = new Set<string>();
   for (const [index, time] of response.hourly.time.entries()) {
-    if (typeof time !== 'string' || time.slice(11, 16) !== '09:00') continue;
-    const date = time.slice(0, 10);
+    // Compact Unix timestamps are UTC seconds. Midnight UTC is 09:00 JST.
+    let date: string;
+    if (typeof time === 'number' && Number.isSafeInteger(time) && time >= 0 && time < 1e10 && time % 86400 === 0) {
+      date = new Date(time * 1000).toISOString().slice(0, 10);
+    } else if (typeof time === 'string' && time.slice(10) === 'T09:00') date = time.slice(0, 10);
+    else continue;
     if (!validDate(date)) continue;
     if (byDate.has(date)) duplicates.add(date);
     const value: unknown = response.hourly.snow_depth[index];
@@ -188,6 +192,7 @@ function hydrateCache(now: number) {
 
 function readCache(key: string, now: number) {
   hydrateCache(now);
+  pruneCache(now);
   return memoryCache.get(key);
 }
 
@@ -210,25 +215,43 @@ export async function fetchSnowDepthHistory(
   validateSelection(resort, elevation);
   const now = new Date();
   const key = cacheKey(resort, elevation, range, now);
-  const cached = readCache(key, now.getTime());
-  if (cached) return { ...cached.data, elevation, elevationM: validateSelection(resort, elevation) };
+  const lookup = (size: HistoryRange) => {
+    const entry = readCache(cacheKey(resort, elevation, size, now), now.getTime());
+    const windows = getCompletedSeasonWindows(size, now);
+    return entry && entry.data.resortId === resort.id && entry.data.seasons.length === size &&
+      entry.data.seasons.every((season, i) => season.startDate === windows[i].startDate &&
+        season.endDate === windows[i].endDate && season.availableDays === season.expectedDays) ? entry : undefined;
+  };
+  const cached = lookup(10) ?? (range === 5 ? lookup(5) : undefined);
+  if (cached) return { ...cached.data, seasons: cached.data.seasons.slice(-range),
+    elevation, elevationM: validateSelection(resort, elevation) };
+  const recent = range === 10 ? lookup(5) : undefined;
 
   const controller = new AbortController();
   const cancel = () => controller.abort(signal?.reason ?? new DOMException('Request cancelled', 'AbortError'));
   signal?.addEventListener('abort', cancel, { once: true });
   const timer = setTimeout(() => controller.abort(new DOMException('History request timed out', 'TimeoutError')), REQUEST_TIMEOUT_MS);
   try {
-    const response = await fetch(buildSnowDepthHistoryUrl(resort, elevation, range, now), { signal: controller.signal });
+    const url = new URL(buildSnowDepthHistoryUrl(resort, elevation, range, now));
+    if (recent) url.searchParams.set('end_date', getCompletedSeasonWindows(10, now)[4].endDate);
+    const response = await fetch(url.href, { signal: controller.signal });
     checkAbort(controller.signal);
     if (!response.ok) throw new Error(`The history service could not load snow depth (HTTP ${response.status}). Please try again.`);
     const payload: unknown = await response.json();
     checkAbort(controller.signal);
     const retrievedAt = new Date().toISOString();
     const data = parseSnowDepthHistoryResponse(payload, resort, elevation, range, retrievedAt, now);
+    if (recent) {
+      data.seasons.splice(5, 5, ...recent.data.seasons);
+      data.retrievedAt = recent.data.retrievedAt;
+      if (data.seasons.every(s => s.availableDays === s.expectedDays)) {
+        data.warnings = data.warnings.filter(w => !w.startsWith('Missing morning'));
+      }
+    }
     // Complete daily series are safe to keep for a week. Incomplete data stays
     // available in the open view but is fetched again next time.
     if (data.seasons.every(season => season.availableDays === season.expectedDays)) {
-      writeCache({ key, storedAt: Date.now(), data });
+      writeCache({ key, storedAt: recent?.storedAt ?? Date.now(), data });
     }
     return data;
   } catch (error) {

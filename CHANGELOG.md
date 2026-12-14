@@ -4,7 +4,18 @@ User-visible changes are grouped by release. Expand a release for the detailed n
 
 ## Unreleased
 
-No unreleased changes recorded.
+<details>
+<summary><strong>0.2.0</strong> · Morning checks and forecast updates</summary>
+
+- Added Today until 11:00 JST, a time-limited personal access check and automatic confirmation when Rusutsu reports open lifts and terrain.
+- Put the decision in the weather illustration. Promote the forecast when station depth is missing or old. Show changes to the median and how many models meet the chosen minimum.
+- Added Niseko Grand Hirafu snow readings, handled positive Rusutsu snowfall and isolated yearless Madarao observations.
+- Highlight promising favourites, expand details on demand and retry failed trip forecasts. Keep preferences in sync across tabs.
+- Shortened partial forecast caching, prevented empty forecast reuse, scoped manual refreshes and protected the offline home screen.
+- Deferred the full mobile catalogue, reused cached winters, enlarged chart labels and added touch inspection.
+- Added morning collection attempts and reused tested builds during scheduled report refreshes.
+
+</details>
 
 <details>
 <summary><strong>0.1.15 — 2026-11-23</strong> · Resort snow depth on Forecast</summary>
