@@ -7,8 +7,9 @@ import './SnowDepthHistory.css';
 
 type Range = 5 | 10;
 const DAY_MS = 86_400_000;
-const PLOT = { width: 820, height: 315, left: 58, right: 18, top: 16, bottom: 42 };
+const PLOT = { width: 820, height: 315, left: 115, right: 18, top: 25, bottom: 56 };
 const COLORS = ['#337ea8', '#c26a49', '#6577a5', '#348577', '#a26c9a', '#b08a35', '#477796', '#bd775b', '#657d57', '#845f83'];
+const seasonColor = (season: SeasonSnowDepth) => COLORS[Number(season.startDate.slice(0, 4)) % COLORS.length];
 const domainStart = Date.UTC(2019, 10, 1);
 const domainDays = 182; // Nov 1–Apr 30, including Feb 29 for consistent alignment.
 const plotWidth = PLOT.width - PLOT.left - PLOT.right;
@@ -62,11 +63,25 @@ function pathFor(values: (number | null)[], maximum: number) {
 function HistoryChart({ seasons, selected, inspectIndex, setInspectIndex, id }: {
   seasons: SeasonSnowDepth[]; selected: string[]; inspectIndex: number; setInspectIndex: (index: number) => void; id: string;
 }) {
+  const chart = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const element = chart.current;
+    if (!element) return;
+    const observer = new ResizeObserver(([entry]) => {
+      const size = Math.min(38, Math.max(12, 12 * PLOT.width / entry.contentRect.width));
+      element.style.setProperty('--axis-size', size + 'px');
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
   const series = useMemo(() => seasons.filter(season => selected.includes(season.season)).map(season => ({
-    season, color: COLORS[seasons.findIndex(item => item.season === season.season) % COLORS.length], values: seriesValues(season),
+    season, color: seasonColor(season), values: seriesValues(season),
   })), [seasons, selected]);
-  const maximumDepth = Math.max(0, ...series.flatMap(item => item.values.filter((value): value is number => value !== null)));
-  const maxAxis = Math.max(100, Math.ceil(maximumDepth / 100) * 100);
+  const { maxAxis, paths } = useMemo(() => {
+    const maximumDepth = Math.max(0, ...series.flatMap(item => item.values.filter((value): value is number => value !== null)));
+    const maxAxis = Math.max(100, Math.ceil(maximumDepth / 100) * 100);
+    return { maxAxis, paths: series.map(item => pathFor(item.values, maxAxis)) };
+  }, [series]);
   const ticks = Array.from({ length: 5 }, (_, index) => maxAxis * (4 - index) / 4);
   const date = dateAt(inspectIndex);
   const monthTicks = [
@@ -83,8 +98,8 @@ function HistoryChart({ seasons, selected, inspectIndex, setInspectIndex, id }: 
   }
 
   return <>
-    <div className="depth-chart-wrap">
-      <svg className="depth-chart" viewBox={`0 0 ${PLOT.width} ${PLOT.height}`} role="img" aria-labelledby={`${id}-chart-title ${id}-chart-desc`} onPointerMove={inspectPointer}>
+    <div className="depth-chart-wrap" ref={chart}>
+      <svg className="depth-chart" viewBox={`0 0 ${PLOT.width} ${PLOT.height}`} role="img" aria-labelledby={`${id}-chart-title ${id}-chart-desc`} onPointerDown={inspectPointer} onPointerMove={inspectPointer}>
         <title id={`${id}-chart-title`}>Estimated snow depth through the winter</title>
         <desc id={`${id}-chart-desc`}>Daily 9 AM Japan time ERA5-Land snow-depth estimates in centimeters for the selected winters. Use the date slider below to inspect each date.</desc>
         {ticks.map((tick, index) => {
@@ -96,8 +111,8 @@ function HistoryChart({ seasons, selected, inspectIndex, setInspectIndex, id }: 
           return <g key={label} className="depth-chart-month"><line x1={x} x2={x} y1={PLOT.top} y2={PLOT.top + plotHeight} /><text x={x} y={PLOT.height - 10} textAnchor="middle">{label}</text></g>;
         })}
         <line className="depth-chart-inspection" x1={PLOT.left + inspectIndex / (domainDays - 1) * plotWidth} x2={PLOT.left + inspectIndex / (domainDays - 1) * plotWidth} y1={PLOT.top} y2={PLOT.top + plotHeight} />
-        {series.map(item => <g key={item.season.season}>
-          {pathFor(item.values, maxAxis).map((path, index) => <path key={index} d={path} stroke={item.color} />)}
+        {series.map((item, line) => <g key={item.season.season}>
+          {paths[line].map((path, index) => <path key={index} d={path} stroke={item.color} />)}
           {item.values[inspectIndex] !== null && <circle className="depth-chart-point" cx={PLOT.left + inspectIndex / (domainDays - 1) * plotWidth} cy={PLOT.top + plotHeight - item.values[inspectIndex]! / maxAxis * plotHeight} r="4.5" fill={item.color} />}
         </g>)}
       </svg>
@@ -106,7 +121,7 @@ function HistoryChart({ seasons, selected, inspectIndex, setInspectIndex, id }: 
     <section className="depth-inspector" aria-label="Depth on selected date">
       <div className="depth-inspector-heading"><span>Snow depth on</span><strong>{shortDate(date)}</strong></div>
       <div className="depth-inspector-values">{series.map(item => <div key={item.season.season}><span><i style={{ background: item.color }} />{item.season.season}</span><strong>{formatDepth(item.values[inspectIndex])}</strong></div>)}</div>
-      <label className="depth-date-slider"><span className="sr-only">Inspect a date between November 1 and April 30</span><input type="range" min="0" max={domainDays - 1} value={inspectIndex} onChange={event => setInspectIndex(Number(event.target.value))} /><span>Nov 1</span><span>Apr 30</span></label>
+      <label className="depth-date-slider"><span className="sr-only">Inspect a date between November 1 and April 30</span><span aria-hidden="true">Nov 1</span><input type="range" min="0" max={domainDays - 1} aria-valuetext={shortDate(date)} value={inspectIndex} onChange={event => setInspectIndex(Number(event.target.value))} /><span aria-hidden="true">Apr 30</span></label>
     </section>
   </>;
 }
@@ -155,8 +170,10 @@ export default function SnowDepthHistory({ resort, elevation, onClose }: { resor
     fetchSnowDepthHistory(resort, elevation, range, controller.signal).then(result => {
       if (!controller.signal.aborted) {
         setState({ key, data: result, error: null });
-        setSelected(result.seasons.slice(-3).map(season => season.season));
-        setInspectIndex(75);
+        setSelected(previous => {
+          const keep = previous.filter(id => result.seasons.some(s => s.season === id));
+          return keep.length ? keep : result.seasons.slice(-3).map(s => s.season);
+        });
       }
     }).catch((reason: unknown) => {
       if (!controller.signal.aborted) setState({ key, data: null, error: reason instanceof Error ? reason.message : 'Unable to load snow-depth history. Please try again.' });
@@ -181,13 +198,13 @@ export default function SnowDepthHistory({ resort, elevation, onClose }: { resor
   }}>
     <header className="snow-depth-header"><div><span className="snow-depth-eyebrow">YOUR MOUNTAIN THROUGH THE YEARS</span><h2 id={`${id}-title`}>Snow depth history</h2><p className="snow-depth-resort">{resort.name}</p><p className="snow-depth-location">{location}</p></div><button ref={closeButton} className="snow-depth-close" onClick={onClose} aria-label="Close snow depth history"><X size={20} aria-hidden="true" /></button></header>
     <div className="snow-depth-content">
-      <p id={`${id}-description`} className="snow-depth-description">Compare the morning snowpack across past winters. Select seasons, then move across the chart to compare the same date.</p>
+      <p id={`${id}-description`} className="snow-depth-description">Compare the morning snowpack across past winters. Select seasons, then tap or drag across the chart to compare the same date.</p>
       <div className="snow-depth-range"><span>Completed winters</span><div role="group" aria-label="Number of winters to show">{([5, 10] as const).map(value => <button key={value} aria-pressed={range === value} onClick={() => setRange(value)}>{value} years</button>)}</div></div>
       <section className="snow-depth-source" aria-label="Historical depth data source"><div><span className="snow-depth-source-badge"><Snowflake size={12} aria-hidden="true" /> MODEL ESTIMATE</span><a href={data?.sourceUrl ?? 'https://open-meteo.com/en/docs/historical-weather-api'} target="_blank" rel="noreferrer">ERA5-Land · about 11 km grid<ExternalLink size={12} aria-hidden="true" /></a></div><p>A 09:00 JST model estimate at this location and mapped elevation. It is not a resort or piste measurement; ERA5-Land can overestimate depth.</p>{hasOfficialSnowfallHistory(resort) && <p className="snow-depth-official-note"><Info size={14} aria-hidden="true" />Published Niseko records cover seasonal snowfall totals, not daily snow depth; they remain separate in Snowfall history.</p>}</section>
       {!online && <p className="snow-depth-offline" role="status"><WifiOff size={15} aria-hidden="true" />You’re offline. Connect to load this winter comparison.</p>}
       <div className="snow-depth-results" aria-busy={loading}>
         {loading ? <div className="snow-depth-message" role="status"><Snowflake size={28} strokeWidth={1.5} aria-hidden="true" /><h3>Looking back at the snowpack</h3><p>Loading {range} winters of daily depth estimates.</p></div> : error ? <div className="snow-depth-message snow-depth-error" role="alert"><h3>Snow depth history is unavailable</h3><p>{error}</p><button onClick={() => setRetry(value => value + 1)}>Try again</button></div> : data && data.seasons.every(season => season.availableDays === 0) ? <div className="snow-depth-message" role="status"><h3>No depth values available</h3><p>This reanalysis source has no 09:00 snow-depth readings for the selected location and winters.</p></div> : data && <>
-          <details className="snow-depth-season-picker"><summary><span>Choose winters</span><span className="snow-depth-selection-count">{selected.length} selected</span><ChevronDown size={15} aria-hidden="true" /></summary><div role="group" aria-label="Choose winters to compare">{data.seasons.map((season, index) => <label key={season.season}><input type="checkbox" checked={selected.includes(season.season)} disabled={selected.length === 1 && selected.includes(season.season)} onChange={() => toggleSeason(season.season)} /><i style={{ background: COLORS[index % COLORS.length] }} /><span>{season.season}</span><small>{season.availableDays}/{season.expectedDays} days</small></label>)}</div></details>
+          <details className="snow-depth-season-picker"><summary><span>Choose winters</span><span className="snow-depth-selection-count">{selected.length} selected</span><ChevronDown size={15} aria-hidden="true" /></summary><div role="group" aria-label="Choose winters to compare">{data.seasons.map(season => <label key={season.season}><input type="checkbox" checked={selected.includes(season.season)} disabled={selected.length === 1 && selected.includes(season.season)} onChange={() => toggleSeason(season.season)} /><i style={{ background: seasonColor(season) }} /><span>{season.season}</span><small>{season.availableDays}/{season.expectedDays} days</small></label>)}</div></details>
           {selected.length > 0 && <section className="snow-depth-chart-section" aria-label="Snow depth comparison"><div className="snow-depth-chart-heading"><h3>Depth through the winter</h3><span>Centimetres · 09:00 JST</span></div><p className="snow-depth-chart-caption">Each line follows estimated snow depth from November to April.</p><HistoryChart seasons={data.seasons} selected={selected} inspectIndex={inspectIndex} setInspectIndex={setInspectIndex} id={id} /></section>}
           {data.seasons.some(season => season.availableDays < season.expectedDays) && <p className="snow-depth-gap-note">Some morning values are missing. Gaps stay empty instead of being treated as zero.</p>}
         </>}

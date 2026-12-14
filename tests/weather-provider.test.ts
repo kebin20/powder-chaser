@@ -3,7 +3,7 @@ import { RESORTS } from '../src/data/resorts';
 import { WEATHER_MODELS } from '../src/data/providers';
 import { addDays, getTripDates, japanDate, overnightHourEnds, overnightWindow } from '../src/lib/dates';
 import {
-  buildForecastUrl, clearWeatherCache, fetchLiveSnapshot, parseForecastResponse,
+  buildForecastUrl, clearWeatherCache, refreshWeather, PARTIAL_TTL_MS, fetchLiveSnapshot, parseForecastResponse,
   WEATHER_CACHE_MAX_ENTRIES, WEATHER_CACHE_TTL_MS,
 } from '../src/lib/weather';
 
@@ -136,6 +136,33 @@ describe('live request and cache behavior', () => {
     ok: true, json: async () => sharedWindowResponse(),
   }));
 
+  it('does not cache an empty weather response', async () => {
+    const empty = sharedWindowResponse();
+    for (const key of Object.keys(empty.hourly)) if (key.startsWith('snowfall_')) empty.hourly[key].fill(null);
+    const fetchMock = successfulFetch().mockResolvedValueOnce(Response.json(empty));
+    vi.stubGlobal('fetch', fetchMock);
+    await expect(fetchLiveSnapshot(RESORT, DATE, 'upper')).rejects.toThrow(/No complete/);
+    expect((await fetchLiveSnapshot(RESORT, DATE, 'upper')).minCm).toBe(28);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('expires partial data early and leaves other resorts cached on explicit refresh', async () => {
+    const partial = sharedWindowResponse();
+    partial.hourly['snowfall_' + WEATHER_MODELS[1].id].fill(null);
+    const fetchMock = successfulFetch().mockResolvedValueOnce(Response.json(partial));
+    vi.stubGlobal('fetch', fetchMock);
+    await fetchLiveSnapshot(RESORT, DATE, 'upper');
+    await fetchLiveSnapshot(RESORTS[1], DATE, 'upper');
+    vi.advanceTimersByTime(PARTIAL_TTL_MS);
+    await fetchLiveSnapshot(RESORT, DATE, 'upper');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    refreshWeather(RESORT, DATE, 'upper');
+    await fetchLiveSnapshot(RESORTS[1], DATE, 'upper');
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    await fetchLiveSnapshot(RESORT, DATE, 'upper');
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+  });
+
   it('requests explicit models, Japan time and the selected reference elevation', () => {
     const url = new URL(buildForecastUrl(RESORT, DATE, 'upper', NOW));
     expect(url.searchParams.get('models')).toBe('jma_msm,ecmwf_ifs025,gfs_global');
@@ -224,7 +251,9 @@ describe('live request and cache behavior', () => {
     const nextDay = await fetchLiveSnapshot(RESORT, addDays(DATE, 1), 'upper');
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(nextDay.typicalCm).toBe(28);
-    await expect(fetchLiveSnapshot(RESORT, DATE, 'upper')).rejects.toThrow(/next two/);
+    // Today is now selectable until 11 JST and requires a separate overnight request.
+    await expect(fetchLiveSnapshot(RESORT, DATE, 'upper')).rejects.toThrow(/No complete/);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it('discards a provider query that crosses Japan midnight before completing', async () => {

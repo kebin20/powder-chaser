@@ -1,7 +1,7 @@
 import type { DataMode, Elevation, ForecastModel, Resort, WeatherSnapshot } from '../types';
 import { getDemoSnapshot, type DemoScenarioId } from '../data/demo';
 import { WEATHER_MODELS } from '../data/providers';
-import { addDays, japanDate, overnightHourEnds } from './dates';
+import { addDays, isSkiMorning, japanDate, overnightHourEnds } from './dates';
 import { assembleSnapshot } from './snapshot';
 
 export const WEATHER_CACHE_TTL_MS = 45 * 60 * 1000;
@@ -9,6 +9,11 @@ export const WEATHER_CACHE_MAX_ENTRIES = 32;
 const CACHE_VERSION = 'powder-weather-v4';
 const STORAGE_KEY = `${CACHE_VERSION}:${import.meta.env.BASE_URL}`;
 const MODEL_IDS = WEATHER_MODELS.map((model) => model.id).join(',');
+export const PARTIAL_TTL_MS = 3 * 60_000;
+export function forecastTTL(snapshot: WeatherSnapshot) {
+  return snapshot.models.every(m => m.complete && m.windKph !== null && m.tempC !== null && m.rainMm !== null)
+    ? WEATHER_CACHE_TTL_MS : PARTIAL_TTL_MS;
+}
 const REQUEST_TIMEOUT_MS = 15_000;
 interface CacheEntry { key: string; queryDay: string; storedAt: number; response: unknown }
 interface PendingRequest {
@@ -34,8 +39,8 @@ function checkAbort(signal?: AbortSignal) {
 function validateSelection(resort: Resort, date: string, elevation: Elevation, now: Date) {
   if (elevation !== 'base' && elevation !== 'upper') throw new Error('Choose base or upper mountain.');
   const today = japanDate(now);
-  if (date !== addDays(today, 1) && date !== addDays(today, 2)) {
-    throw new Error('Live forecasts support the next two mornings in Japan. Refresh the trip dates.');
+  if (!(date === today && isSkiMorning(now)) && date !== addDays(today, 1) && date !== addDays(today, 2)) {
+    throw new Error('Live forecasts support the next two mornings in Japan and today before 11:00 JST. Refresh the trip dates.');
   }
   if (!resort.id || !Number.isFinite(resort.latitude) || !Number.isFinite(resort.longitude)
     || resort.latitude < 24 || resort.latitude > 46 || resort.longitude < 122 || resort.longitude > 146) {
@@ -48,13 +53,15 @@ function validateSelection(resort: Resort, date: string, elevation: Elevation, n
 export function buildForecastUrl(resort: Resort, date: string, elevation: Elevation, now = new Date()): string {
   validateSelection(resort, date, elevation, now);
   const today = japanDate(now);
+  const morning = date === today;
   const parameters = new URLSearchParams({
     latitude: String(resort.latitude), longitude: String(resort.longitude),
     models: MODEL_IDS,
     hourly: 'snowfall,temperature_2m,wind_speed_10m,rain',
     // Both overnight windows fit 38 hourly samples. The first sample at 19:00
     // contains snowfall for 18:00–19:00; the final one ends at 08:00 on day two.
-    timezone: 'Asia/Tokyo', start_hour: `${today}T19:00`, end_hour: `${addDays(today, 2)}T08:00`,
+    timezone: 'Asia/Tokyo', start_hour: `${morning ? addDays(today, -1) : today}T19:00`,
+    end_hour: `${morning ? today : addDays(today, 2)}T08:00`,
     temperature_unit: 'celsius', wind_speed_unit: 'kmh', precipitation_unit: 'mm',
   });
   const meters = elevation === 'upper' ? resort.upperElevationM : resort.baseElevationM;
@@ -136,9 +143,9 @@ export function parseForecastResponse(
 }
 
 /** Both ski mornings come from one bounded payload; the query day bounds reuse. */
-function cacheKey(resort: Resort, queryDay: string, elevation: Elevation): string {
+function cacheKey(resort: Resort, queryDay: string, elevation: Elevation, morning: boolean): string {
   const meters = elevation === 'upper' ? resort.upperElevationM : resort.baseElevationM;
-  return JSON.stringify([resort.id, resort.latitude, resort.longitude, queryDay, meters ?? 'auto', MODEL_IDS]);
+  return JSON.stringify([resort.id, resort.latitude, resort.longitude, queryDay, meters ?? 'auto', morning ? MODEL_IDS + ':morning' : MODEL_IDS]);
 }
 
 function validStoredKey(key: string, queryDay: string): boolean {
@@ -149,15 +156,19 @@ function validStoredKey(key: string, queryDay: string): boolean {
     return typeof id === 'string' && id.length > 0
       && typeof latitude === 'number' && Number.isFinite(latitude) && latitude >= 24 && latitude <= 46
       && typeof longitude === 'number' && Number.isFinite(longitude) && longitude >= 122 && longitude <= 146
-      && day === queryDay && models === MODEL_IDS
+      && day === queryDay && (models === MODEL_IDS || models === MODEL_IDS + ':morning')
       && (meters === 'auto' || (typeof meters === 'number' && Number.isFinite(meters) && meters >= 0 && meters <= 4000));
   } catch { return false; }
+}
+
+function requestedOffsets(key: string) {
+  return JSON.parse(key)[5] === MODEL_IDS + ':morning' ? [0] : [1, 2];
 }
 
 /** Incomplete forecasts may be useful in memory, but should not survive a reload. */
 function completePayload(entry: CacheEntry): boolean {
   try {
-    return [1, 2].every((days) => providerWindow(
+    return requestedOffsets(entry.key).every((days) => providerWindow(
       entry.response, addDays(entry.queryDay, days), new Date(entry.storedAt).toISOString(),
     ).models.every((model) => model.complete && model.rainMm !== null && model.tempC !== null && model.windKph !== null));
   } catch { return false; }
@@ -166,7 +177,7 @@ function completePayload(entry: CacheEntry): boolean {
 function pruneCache(now: number) {
   const queryDay = japanDate(new Date(now));
   for (const [key, entry] of memoryCache) {
-    if (entry.queryDay !== queryDay || entry.storedAt > now || now - entry.storedAt >= WEATHER_CACHE_TTL_MS) {
+    if (entry.queryDay !== queryDay || entry.storedAt > now || now - entry.storedAt >= (persistentKeys.has(key) ? WEATHER_CACHE_TTL_MS : PARTIAL_TTL_MS)) {
       memoryCache.delete(key);
       persistentKeys.delete(key);
     }
@@ -186,7 +197,7 @@ function readCache(key: string, now: number): CacheEntry | undefined {
     storageLoaded = true;
     try {
       const raw = globalThis.localStorage?.getItem(STORAGE_KEY);
-      const entries: unknown = raw ? JSON.parse(raw) : null;
+      const entries: unknown = raw && raw.length <= 1_000_000 ? JSON.parse(raw) : null;
       const queryDay = japanDate(new Date(now));
       if (Array.isArray(entries)) {
         for (const value of entries.slice(-WEATHER_CACHE_MAX_ENTRIES)) {
@@ -213,11 +224,25 @@ function writeCache(entry: CacheEntry) {
   if (completePayload(entry)) persistentKeys.add(entry.key);
   else persistentKeys.delete(entry.key);
   pruneCache(Date.now());
+  persist();
+}
+
+function persist() {
   try {
     const entries = [...memoryCache.values()].filter((value) => persistentKeys.has(value.key));
     if (entries.length) globalThis.localStorage?.setItem(STORAGE_KEY, JSON.stringify(entries));
     else globalThis.localStorage?.removeItem(STORAGE_KEY);
   } catch { /* Live forecasts still work when storage is denied or full. */ }
+}
+
+export function refreshWeather(resort: Resort, date: string, elevation: Elevation) {
+  const day = japanDate();
+  const key = cacheKey(resort, day, elevation, date === day);
+  readCache(key, Date.now());
+  memoryCache.delete(key);
+  persistentKeys.delete(key);
+  pendingRequests.delete(key);
+  persist();
 }
 
 export function clearWeatherCache() {
@@ -247,7 +272,10 @@ async function fetchProviderPayload(
     }
     providerFields(response);
     const entry = { key, queryDay, storedAt, response };
-    if (generation === cacheGeneration) writeCache(entry);
+    if (generation === cacheGeneration && pendingRequests.get(key)?.controller === controller) {
+      if (requestedOffsets(key).some(offset => providerWindow(response, addDays(queryDay, offset),
+        new Date(storedAt).toISOString()).models.some(m => m.complete))) writeCache(entry);
+    }
     return entry;
   } catch (error) {
     if (controller.signal.aborted) {
@@ -303,13 +331,14 @@ export async function fetchLiveSnapshot(
   const now = new Date();
   const url = buildForecastUrl(resort, date, elevation, now);
   const queryDay = japanDate(now);
-  const key = cacheKey(resort, queryDay, elevation);
+  const key = cacheKey(resort, queryDay, elevation, date === queryDay);
   const cached = readCache(key, now.getTime());
   if (cached) {
     try {
       const snapshot = parseForecastResponse(cached.response, resort, date, elevation, new Date(cached.storedAt).toISOString());
       checkAbort(signal);
-      return snapshot;
+      if (snapshot.minCm !== null) return snapshot;
+      memoryCache.delete(key);
     } catch (error) {
       checkAbort(signal);
       memoryCache.delete(key);
@@ -334,7 +363,9 @@ export async function fetchLiveSnapshot(
   }
   const entry = await consumeRequest(key, request, signal);
   checkAbort(signal);
-  return parseForecastResponse(entry.response, resort, date, elevation, new Date(entry.storedAt).toISOString());
+  const snapshot = parseForecastResponse(entry.response, resort, date, elevation, new Date(entry.storedAt).toISOString());
+  if (snapshot.minCm === null) throw new Error('No complete overnight snowfall forecasts. Please retry.');
+  return snapshot;
 }
 
 export async function getWeatherSnapshot(

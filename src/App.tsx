@@ -1,6 +1,9 @@
 import { lazy, Suspense, useEffect, useMemo, useRef, useState, type RefObject, type MouseEvent } from 'react';
 import { ChartNoAxesColumn, CalendarDays, Check, ChevronDown, ChevronLeft, ChevronRight, Cloud, CloudRain, CloudSun, ExternalLink, Heart, Info, MapPin, MountainSnow, Search, SlidersHorizontal, Snowflake, Star, Thermometer, WifiOff, Wind, X } from 'lucide-react';
-import { CATALOGUE_METADATA, RESORTS, RESORT_REGIONS, searchResorts } from './data/resorts';
+import { STARTERS } from './data/starters';
+import { cm, confidenceDetail, feedDelayed, morningAccess, snowRange, withAccess } from './lib/outlook';
+import MorningCheck from './components/MorningCheck';
+import ForecastChange from './components/ForecastChange';
 import cloudImage from './assets/snow-cloud.svg?no-inline';
 import treeImage from './assets/snowy-tree.svg?no-inline';
 import HistoryBoundary from './components/HistoryBoundary';
@@ -9,10 +12,10 @@ import DecisionSignals from './components/DecisionSignals';
 import ResortSnowCard from './components/ResortSnowCard';
 import { DEMO_SCENARIOS, getDemoError, getDemoSnapshot, hasDemoScenario, normalizeDemoScenario, type DemoScenarioId } from './data/demo';
 import { evaluatePowder } from './lib/decision';
-import { formatJapanTime, getTripDates, overnightWindow } from './lib/dates';
-import { clearWeatherCache, fetchLiveSnapshot, WEATHER_CACHE_TTL_MS } from './lib/weather';
-import { clearResortReportCache } from './lib/resort-reports';
-import { useResortDepth, type ResortDepth } from './lib/use-resort-depth';
+import { formatJapanTime, japanDate, skiDates, overnightWindow } from './lib/dates';
+import { refreshWeather, fetchLiveSnapshot, forecastTTL } from './lib/weather';
+import { clearResortReportCache, getResortReportView } from './lib/resort-reports';
+import { useReports, resortDepthFor, type ResortDepth } from './lib/use-resort-depth';
 import { normalizePreferences, type Preferences } from './lib/preferences';
 import type { DataMode, Elevation, PowderDecision, Resort, TripDate, WeatherSnapshot } from './types';
 import { version as appVersion } from '../package.json';
@@ -27,38 +30,37 @@ function readPreferences(): Preferences {
   try { return normalizePreferences(JSON.parse(localStorage.getItem(storeKey) || '{}')); }
   catch { return normalizePreferences(null); }
 }
-function number(value: number | null, decimals = 0) { return value === null ? '—' : value.toFixed(decimals); }
-function snowRange(snapshot: WeatherSnapshot) {
-  if (snapshot.minCm === null || snapshot.maxCm === null) return '—';
-  return snapshot.minCm === snapshot.maxCm ? number(snapshot.minCm) : `${number(snapshot.minCm)}–${number(snapshot.maxCm)}`;
+function peak(snapshot: WeatherSnapshot, metric: 'windKph' | 'tempC') {
+  const values = snapshot.models.filter(m => m.complete).map(m => m[metric]);
+  return values.length && !values.includes(null) ? Math.max(...values as number[]) : null;
 }
 function useSnapshot(resort: Resort, date: string, elevation: Elevation, mode: DataMode, enabled = true, refresh = 0, scenario: DemoScenarioId = 'resort-default') {
   const [routineRefresh, setRoutineRefresh] = useState(0);
   const reconnectGeneration = useRef(0);
   const generationAtAttemptStart = useRef(0);
-  const key = `${resort.id}:${date}:${elevation}:${mode}:${mode === 'demo' ? scenario : ''}:${refresh}:${routineRefresh}`;
-  const [state, setState] = useState<{ key: string; data: WeatherSnapshot | null; error: string | null }>({ key: '', data: null, error: null });
+  const key = `${japanDate()}:${resort.id}:${date}:${elevation}:${mode}:${mode === 'demo' ? scenario : ''}`;
+  const [state, setState] = useState<{ key: string; data: WeatherSnapshot | null; error: string | null; pending?: boolean }>({ key: '', data: null, error: null });
   const demoError = mode === 'demo' ? getDemoError(scenario) : null;
   const demo = useMemo(() => mode === 'demo' && !getDemoError(scenario) && hasDemoScenario(resort, scenario) ? getDemoSnapshot(resort, date, elevation, new Date(), scenario) : null, [resort, date, elevation, mode, scenario, refresh]);
   useEffect(() => {
     if (mode !== 'live' || !enabled) return;
     const controller = new AbortController();
     generationAtAttemptStart.current = reconnectGeneration.current;
-    setState({ key, data: null, error: null });
+    setState(old => ({ key, data: old.key === key ? old.data : null, error: null, pending: true }));
     fetchLiveSnapshot(resort, date, elevation, controller.signal).then(data => {
       if (!controller.signal.aborted) setState({ key, data, error: null });
     }).catch((error: unknown) => {
-      if (!controller.signal.aborted) setState({ key, data: null, error: error instanceof Error ? error.message : 'Unable to fetch forecasts. Please try again.' });
+      if (!controller.signal.aborted) setState(old => ({ key, data: old.key === key ? old.data : null, error: error instanceof Error ? error.message : 'Unable to fetch forecasts. Please try again.' }));
     });
     return () => controller.abort();
-  }, [key, mode, enabled, resort, date, elevation]);
+  }, [key, mode, enabled, resort, date, elevation, refresh, routineRefresh]);
   useEffect(() => {
     if (mode !== 'live' || !enabled) return;
     const retrievedAt = state.data ? new Date(state.data.updatedAt).getTime() : null;
     let requested = false;
     const checkFreshness = () => {
-      if (requested || state.key !== key || document.visibilityState === 'hidden' || !navigator.onLine) return;
-      if ((state.error && reconnectGeneration.current > generationAtAttemptStart.current) || (retrievedAt !== null && Date.now() - retrievedAt >= WEATHER_CACHE_TTL_MS)) {
+      if (requested || state.pending || state.key !== key || document.visibilityState === 'hidden' || !navigator.onLine) return;
+      if ((state.error && reconnectGeneration.current > generationAtAttemptStart.current) || (!state.error && retrievedAt !== null && state.data && Date.now() - retrievedAt >= forecastTTL(state.data))) {
         requested = true;
         // Re-read through the provider cache; only explicit Refresh clears it.
         // Once this advances, the loaded-key guard blocks further checks while loading.
@@ -80,7 +82,7 @@ function useSnapshot(resort: Resort, date: string, elevation: Elevation, mode: D
       document.removeEventListener('visibilitychange', checkFreshness);
     };
   }, [mode, enabled, key, state]);
-  return { snapshot: mode === 'demo' ? demo : state.key === key ? state.data : null, error: mode === 'demo' ? demoError ?? (!hasDemoScenario(resort, scenario) ? 'Choose a test scenario in Preferences for this resort, or return to live forecasts.' : null) : state.key === key ? state.error : null, loading: mode === 'live' && enabled && (state.key !== key || (!state.data && !state.error)) };
+  return { refreshing: !!state.pending && !!state.data && state.key === key && mode === 'live', snapshot: mode === 'demo' ? demo : state.key === key ? state.data : null, error: mode === 'demo' ? demoError ?? (!hasDemoScenario(resort, scenario) ? 'Choose a test scenario in Preferences for this resort, or return to live forecasts.' : null) : state.key === key ? state.error : null, loading: mode === 'live' && enabled && (state.key !== key || (!state.data && !state.error)) };
 }
 /** Match the CSS breakpoint so phones do not build a hidden desktop catalogue. */
 function useDesktopLayout() {
@@ -101,7 +103,8 @@ function closeOnBackdrop(event: MouseEvent<HTMLDialogElement>) {
 function Status({ decision }: { decision: PowderDecision }) {
   return <span className={`status ${decision.status}`} aria-label={`Overall trip recommendation: ${decision.status}`}>{decision.status === 'go' && <Check size={14} aria-hidden="true" />}{decision.status.toUpperCase()}</span>;
 }
-function Hero({ snapshot, resort, elevation, loading, resortDepth }: {
+function Hero({ snapshot, resort, elevation, loading, resortDepth, decision }: {
+  decision: PowderDecision | null;
   snapshot: WeatherSnapshot | null; resort: Resort; elevation: Elevation; loading: boolean; resortDepth: ResortDepth;
 }) {
   const [slide, setSlide] = useState(0);
@@ -126,9 +129,15 @@ function Hero({ snapshot, resort, elevation, loading, resortDepth }: {
       if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.3) setSlide(current => 1 - current);
     }} onPointerCancel={() => { touch.current = null; }}>
       {slide === 0 ? <div className="hero-slide weather-slide" role="group" aria-label="Weather, slide 1 of 2">
-        <span className="hero-eyebrow">YOUR NEXT SNOW DAY</span>
+        {decision ? <Status decision={decision} /> : <span className="hero-eyebrow">YOUR NEXT SNOW DAY</span>}
         {loading || !snapshot || snapshot.maxCm === null ? <Cloud className="alternate-weather" size={104} strokeWidth={1.25} aria-hidden="true" /> : rain ? <CloudRain className="alternate-weather" size={108} strokeWidth={1.25} aria-hidden="true" /> : quiet ? <CloudSun className="alternate-weather" size={104} strokeWidth={1.25} aria-hidden="true" /> : <img className="weather-illustration" src={cloudImage} width={480} height={371} decoding="async" fetchPriority="high" alt="" />}
-        <div className="hero-caption"><h2>{label}</h2><p>{(elevation === 'upper' ? resort.upperElevationM : resort.baseElevationM) === null ? 'Resort area' : elevation === 'upper' ? 'Upper mountain' : 'Base area'} · {resort.region}</p></div>
+        <div className="hero-caption">
+          <h2>{decision ? decision.outlook.status === 'promising' ? 'Promising powder'
+            : decision.outlook.status === 'low' ? 'Low powder potential'
+            : decision.outlook.status === 'unknown' ? 'Forecast uncertain' : 'Mixed outlook' : label}</h2>
+          <p>{decision ? snapshot?.operations.verifiedBy === 'user' ? 'Access confirmed by you'
+            : decision.access.status === 'unconfirmed' ? 'Access unconfirmed' : decision.access.label : resort.region}</p>
+        </div>
       </div> : <div className="hero-slide depth-slide" role="group" aria-label="Total snow depth, slide 2 of 2">
         <div className="depth-scene"><img className="tree-illustration" src={treeImage} width={640} height={425} decoding="async" alt="" />
         <div className="depth-label"><span className="hero-eyebrow">TOTAL SNOW DEPTH</span><div className="depth-value">{depthText}{depth !== null && <span>cm</span>}</div><p>{depthLabel}</p></div>
@@ -159,8 +168,8 @@ function Evidence({ snapshot, resort, elevation, setElevation, refresh }: {
         {snapshot ? <>
           <h3>Overnight snowfall by model</h3>
           <p className="small muted">{snapshot.window.start.slice(0, 10)} 18:00 → {snapshot.date} 08:00 JST</p>
-          <div className="model-comparison">{snapshot.models.map(model => <div className="model-row" key={model.id}><a href={model.sourceUrl} target="_blank" rel="noreferrer">{model.label}<ExternalLink size={10} /></a><div className="model-track"><i style={{ width: `${Math.min((model.snowfallCm ?? 0) / top * 100, 100)}%` }} /></div><strong>{model.complete ? `${number(model.snowfallCm)} cm` : 'Unavailable'}</strong></div>)}</div>
-          <div className="evidence-facts"><div><Thermometer size={15} /><span>Temperature<strong>{number(snapshot.tempC)}°C</strong></span></div><div><Wind size={15} /><span>Wind<strong>{number(snapshot.windKph)} km/h</strong></span></div></div>
+          <div className="model-comparison">{snapshot.models.map(model => <div className="model-row" key={model.id}><a href={model.sourceUrl} target="_blank" rel="noreferrer">{model.label}<ExternalLink size={10} /></a><div className="model-track"><i style={{ width: `${Math.min((model.snowfallCm ?? 0) / top * 100, 100)}%` }} /></div><strong>{model.complete ? `${cm(model.snowfallCm)} cm` : 'Unavailable'}</strong></div>)}</div>
+          <div className="evidence-facts"><div><Thermometer size={15} /><span>Highest temperature<strong>{cm(peak(snapshot, 'tempC'))}°C</strong></span></div><div><Wind size={15} /><span>Peak wind<strong>{cm(peak(snapshot, 'windKph'))} km/h</strong></span></div></div>
         </> : <p className="small muted">Model details are unavailable until a complete forecast loads.</p>}
         {snapshot && <div className="retrieval"><span>{snapshot.mode === 'demo' ? snapshot.updatedLabel : `Retrieved ${formatJapanTime(snapshot.updatedAt)}`}</span>{snapshot.mode === 'live' && <button className="text-button" onClick={refresh}>Refresh</button>}</div>}
       </details>
@@ -168,7 +177,7 @@ function Evidence({ snapshot, resort, elevation, setElevation, refresh }: {
   </details>;
 }
 function ResortList({ items, favorites, onSelect, onFavorite, selectedId, empty, listRef }: { items: Resort[]; favorites: string[]; onSelect: (id: string) => void; onFavorite: (id: string) => void; selectedId?: string; empty: string; listRef?: RefObject<HTMLDivElement | null> }) {
-  const listKey = items.map(item => item.id).join(':');
+  const listKey = useMemo(() => items.map(item => item.id).join(':'), [items]);
   const [paging, setPaging] = useState({ key: '', limit: 24 });
   const limit = paging.key === listKey ? paging.limit : 24;
   const displayed = items.slice(0, limit);
@@ -184,8 +193,18 @@ export default function App() {
   const desktop = useDesktopLayout();
   const [preferences, setPreferences] = useState(readPreferences);
   const [view, setView] = useState<View>('forecast');
-  const [dates, setDates] = useState(getTripDates);
-  const [dateIndex, setDateIndex] = useState(0);
+  const [dates, setDates] = useState(skiDates);
+  const [selectedDate, setSelectedDate] = useState('');
+  const dateIndex = Math.max(0, dates.findIndex(item => item.date === selectedDate));
+  const setDateIndex = (index: number) => setSelectedDate(dates[index].date);
+  const [checks, setChecks] = useState<Record<string, number>>({});
+  const [sessionOnly, setSessionOnly] = useState(() => {
+    try { localStorage.getItem(storeKey); return false; }
+    catch { return true; }
+  });
+  const savedState = useRef({ preferences, sessionOnly });
+  const [catalogue, setCatalogue] = useState<typeof import('./data/resorts')>();
+  const [catalogueFailed, setCatalogueFailed] = useState(false);
   const [query, setQuery] = useState('');
   const [region, setRegion] = useState('All');
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -197,42 +216,96 @@ export default function App() {
   const sidebarList = useRef<HTMLDivElement>(null);
   const settings = useRef<HTMLDialogElement>(null);
   const explorer = useRef<HTMLDialogElement>(null);
-  const resort = RESORTS.find(r => r.id === preferences.resortId) || RESORTS[0];
-  const date = dates[dateIndex];
-  const data = useSnapshot(resort, date.date, preferences.elevation, preferences.mode, view !== 'favorites', refresh, preferences.demoScenario);
-  const resortDepth = useResortDepth(resort, date.date, preferences.mode, data.snapshot, view === 'forecast', refresh);
-  const alternate = useSnapshot(resort, dates[1 - dateIndex].date, preferences.elevation, preferences.mode, view === 'plan', refresh, preferences.demoScenario);
-  const demoScenario = DEMO_SCENARIOS.find(scenario => scenario.id === preferences.demoScenario)!;
-  const decision = data.snapshot ? evaluatePowder(data.snapshot, preferences.threshold) : null;
-  useEffect(() => { try { localStorage.setItem(storeKey, JSON.stringify(preferences)); } catch { /* Browsing remains available when storage is blocked. */ } }, [preferences]);
+  const needsCatalogue = desktop || explorerOpen || !STARTERS.some(r => r.id === preferences.resortId)
+    || (view === 'favorites' && preferences.favorites.some(id => !STARTERS.some(r => r.id === id)));
   useEffect(() => {
-    const updateDates = () => {
-      if (document.visibilityState === 'hidden') return;
-      const next = getTripDates();
-      if (next[0].date !== dates[0].date) { setDates(next); setDateIndex(0); }
+    if (needsCatalogue && !catalogue) import('./data/resorts').then(setCatalogue).catch(() => setCatalogueFailed(true));
+  }, [needsCatalogue, catalogue]);
+  const RESORTS = catalogue?.RESORTS ?? STARTERS;
+  const RESORT_REGIONS = catalogue?.RESORT_REGIONS ?? [];
+  const byId = useMemo(() => new Map(RESORTS.map(r => [r.id, r])), [RESORTS]);
+  const resort = byId.get(preferences.resortId) ?? RESORTS[0];
+  const date = dates[dateIndex];
+  const reports = useReports(preferences.mode, refresh);
+  const report = getResortReportView(reports.payload, resort.id, date.date);
+  const live = preferences.mode === 'live';
+  const morning = live && date.date === japanDate();
+  const checkKey = (id: string) => id + ':' + preferences.elevation;
+  const decorate = (snapshot: WeatherSnapshot) => withAccess(snapshot, reports.payload, checks[checkKey(snapshot.resortId)]);
+  const data = useSnapshot(resort, date.date, preferences.elevation, preferences.mode, view !== 'favorites' && (!!catalogue || resort.id === preferences.resortId), refresh, preferences.demoScenario);
+  const resortDepth = resortDepthFor(reports, resort, date.date, preferences.mode, data.snapshot);
+  const others = dates.filter(item => item !== date);
+  const alternate = useSnapshot(resort, others[0].date, preferences.elevation, preferences.mode, view === 'plan', refresh, preferences.demoScenario);
+  const third = useSnapshot(resort, others[1]?.date ?? date.date, preferences.elevation, preferences.mode, view === 'plan' && !!others[1], refresh, preferences.demoScenario);
+  const active = data.snapshot && decorate(data.snapshot);
+  const demoScenario = DEMO_SCENARIOS.find(scenario => scenario.id === preferences.demoScenario)!;
+  const decision = active && !data.error ? evaluatePowder(active, preferences.threshold) : null;
+  const access = morning ? morningAccess(resort.id, date.date, reports.payload, checks[checkKey(resort.id)]) : null;
+  const personal = access?.verifiedBy === 'user';
+  useEffect(() => {
+    const sync = (event: StorageEvent) => {
+      if (!savedState.current.sessionOnly && (event.key === storeKey || event.key === null)) {
+        const latest = readPreferences();
+        savedState.current.preferences = latest;
+        setPreferences(latest);
+      }
     };
-    const timer = window.setInterval(updateDates, 60_000);
-    window.addEventListener('focus', updateDates);
-    window.addEventListener('online', updateDates);
-    document.addEventListener('visibilitychange', updateDates);
+    window.addEventListener('storage', sync);
+    return () => window.removeEventListener('storage', sync);
+  }, []);
+  useEffect(() => {
+    const tick = () => {
+      if (document.visibilityState !== 'hidden') setDates(skiDates());
+    };
+    const timer = window.setInterval(tick, 60_000);
+    window.addEventListener('focus', tick);
+    window.addEventListener('online', tick);
+    document.addEventListener('visibilitychange', tick);
     return () => {
       window.clearInterval(timer);
-      window.removeEventListener('focus', updateDates);
-      window.removeEventListener('online', updateDates);
-      document.removeEventListener('visibilitychange', updateDates);
+      window.removeEventListener('focus', tick);
+      window.removeEventListener('online', tick);
+      document.removeEventListener('visibilitychange', tick);
     };
-  }, [dates]);
+  }, []);
   useEffect(() => {
     const update = () => setOnline(navigator.onLine);
     window.addEventListener('online', update); window.addEventListener('offline', update);
     return () => { window.removeEventListener('online', update); window.removeEventListener('offline', update); };
   }, []);
-  const patch = (value: Partial<Preferences>) => setPreferences(current => ({ ...current, ...value }));
+  const patch = (change: Partial<Preferences> | ((latest: Preferences) => Partial<Preferences>)) => {
+    // Read-modify-write under one origin lock to preserve simultaneous edits in other tabs.
+    const save = () => {
+      const previous = savedState.current;
+      let latest = previous.preferences;
+      try {
+        if (!previous.sessionOnly) latest = normalizePreferences(JSON.parse(localStorage.getItem(storeKey) ?? '{}'));
+      } catch { /* Keep the current session's settings. */ }
+      const next = { ...latest, ...(typeof change === 'function' ? change(latest) : change) };
+      let sessionOnly = false;
+      try { localStorage.setItem(storeKey, JSON.stringify(next)); }
+      catch { sessionOnly = true; }
+      savedState.current = { preferences: next, sessionOnly };
+      setPreferences(next);
+      setSessionOnly(sessionOnly);
+    };
+    if (navigator.locks) void navigator.locks.request(storeKey, save).catch(save);
+    else save();
+  };
   const openExplorer = () => { setExplorerOpen(true); explorer.current?.showModal(); };
-  const toggleFavorite = (id: string) => setPreferences(current => ({ ...current, favorites: current.favorites.includes(id) ? current.favorites.filter(item => item !== id) : [...current.favorites, id] }));
-  const selectResort = (id: string) => { const selected = RESORTS.find(item => item.id === id); patch({ resortId: id, ...(selected && !hasDemoScenario(selected, preferences.demoScenario) ? { mode: 'live' } : {}) }); setHistoryOpen(false); setView('forecast'); explorer.current?.close(); };
-  const filtered = useMemo(() => searchResorts(query, region), [query, region]);
-  const saved = preferences.favorites.flatMap(id => { const selected = RESORTS.find(item => item.id === id); return selected ? [selected] : []; });
+  const toggleFavorite = (id: string) => patch(current => ({
+    favorites: current.favorites.includes(id) ? current.favorites.filter(item => item !== id) : [...current.favorites, id],
+  }));
+  const selectResort = (id: string) => {
+    const selected = byId.get(id);
+    patch(current => ({ resortId: id, ...(selected && !hasDemoScenario(selected, current.demoScenario) ? { mode: 'live' as const } : {}) }));
+    setHistoryOpen(false); setDepthHistoryOpen(false);
+    explorer.current?.close();
+    navigate('forecast');
+    requestAnimationFrame(() => document.querySelector<HTMLElement>('.resort-heading')?.focus({ preventScroll: true }));
+  };
+  const filtered = useMemo(() => catalogue?.searchResorts(query, region) ?? [], [catalogue, query, region]);
+  const saved = useMemo(() => preferences.favorites.flatMap(id => byId.get(id) ?? []), [preferences.favorites, byId]);
   useEffect(() => {
     const list = sidebarList.current;
     if (!list) return;
@@ -243,7 +316,7 @@ export default function App() {
     return () => observer.disconnect();
   }, [filtered.length, desktop]);
   const reload = () => {
-    clearWeatherCache();
+    refreshWeather(resort, date.date, preferences.elevation);
     clearResortReportCache();
     setRefresh(value => value + 1);
   };
@@ -253,18 +326,24 @@ export default function App() {
   const filterControls = <><label className="search-field"><Search size={15} /><input placeholder="Resort name · English or 日本語" aria-label="Search resorts" value={query} onChange={event => setQuery(event.target.value)} /></label><label className="prefecture-filter"><span>Prefecture</span><select aria-label="Filter by prefecture" value={region} onChange={event => setRegion(event.target.value)}><option value="All">All Japan · {RESORTS.length}</option>{RESORT_REGIONS.map(item => <option key={item} value={item}>{item}</option>)}</select></label></>;
   const navigate = (newView: View) => { setView(newView); window.scrollTo({ top: 0 }); };
   const nav = <nav className="app-navigation" aria-label="Main navigation">{([{ id: 'forecast', label: 'Forecast', Icon: Snowflake }, { id: 'favorites', label: 'Favorites', Icon: Star }, { id: 'plan', label: 'Plan a trip', Icon: CalendarDays }] as const).map(item => <button key={item.id} className={view === item.id ? 'active' : ''} aria-current={view === item.id ? 'page' : undefined} onClick={() => navigate(item.id)}><item.Icon size={19} /><span>{item.label}</span></button>)}</nav>;
+  if (!byId.has(preferences.resortId) && !catalogue) return <p className="loading-card" role="status">
+    {catalogueFailed ? 'Could not load your saved mountain.' : 'Loading your mountain…'}
+    {catalogueFailed && <button className="text-button" onClick={() => location.reload()}>Retry</button>}
+  </p>;
+  const catalogueStatus = catalogue ? '' : catalogueFailed ? 'Catalogue unavailable. Reload to retry.' : 'Loading resorts…';
   return <div className="app-shell">
     <a className="skip-link" href="#main-content">Skip to content</a>
     {desktop && <aside className="desktop-sidebar">
       <a className="brand" href={BASE} aria-label="Powder Chaser home"><MountainSnow size={25} strokeWidth={1.5} /><span>Powder Chaser</span></a>
-      <div className="sidebar-intro"><span className="eyebrow">JAPAN, ONE SNOW DAY AT A TIME</span><h2>Follow the<br />fresh snow.</h2><p>A clearer view of your mountains.</p></div>
       {nav}
-      <div className="sidebar-discover"><div className="section-heading"><h2>Find your mountain</h2><span>{RESORTS.length} resorts</span></div>{filterControls}<ResortList items={filtered} favorites={preferences.favorites} onSelect={selectResort} onFavorite={toggleFavorite} selectedId={resort.id} listRef={sidebarList} empty="No resorts match. Try another name or region." />{resortListOverflows && <p className="resort-scroll-hint"><ChevronDown size={12} aria-hidden="true" />Scroll for more resorts</p>}</div>
+      <div className="sidebar-discover"><div className="section-heading"><h2>Find your mountain</h2><span>{catalogue?.RESORTS.length ?? "…"} resorts</span></div>{filterControls}<ResortList items={filtered} favorites={preferences.favorites} onSelect={selectResort} onFavorite={toggleFavorite} selectedId={resort.id} listRef={sidebarList} empty={catalogueStatus || "No resorts match. Try another name or region."} />{resortListOverflows && <p className="resort-scroll-hint"><ChevronDown size={12} aria-hidden="true" />Scroll for more resorts</p>}</div>
       <div className="sidebar-bottom"><span><MapPin size={12} />Made for Japan</span><button className="text-button" onClick={() => settings.current?.showModal()}><SlidersHorizontal size={13} />Preferences</button></div>
     </aside>}
     <div className="main-column">
       <header className="mobile-header"><a className="brand" href={BASE}><MountainSnow size={22} strokeWidth={1.5} /><span>Powder Chaser</span></a><div className="header-actions">{import.meta.env.VITE_APP_ENV === 'staging' && <span className="environment-badge">STAGING</span>}<button className="icon-button settings-button" onClick={() => settings.current?.showModal()} aria-label="Open preferences"><SlidersHorizontal size={18} /></button></div></header>
-      <div className="desktop-topline"><span>A little closer to powder.</span><div className="header-actions">{import.meta.env.VITE_APP_ENV === 'staging' && <span className="environment-badge">STAGING</span>}<button className="icon-button" onClick={() => settings.current?.showModal()} aria-label="Open preferences"><SlidersHorizontal size={17} /></button></div></div>
+      <div className="desktop-topline"><span>Japan · Ski mornings</span><div className="header-actions">{import.meta.env.VITE_APP_ENV === 'staging' && <span className="environment-badge">STAGING</span>}<button className="icon-button" onClick={() => settings.current?.showModal()} aria-label="Open preferences"><SlidersHorizontal size={17} /></button></div></div>
+      {catalogue && !byId.has(preferences.resortId) && <p className="offline-banner" role="status">Saved resort unavailable. Showing {resort.name}.</p>}
+      {sessionOnly && <p role="status" className="offline-banner">Storage unavailable. Changes last for this session.</p>}
       {!online && <div className="offline-banner" role="status"><WifiOff size={14} />Offline · cached pages are available; forecasts need a connection.</div>}
       {preferences.mode === 'demo' && <div className="demo-banner" role="status"><div><span>WINTER DEMO · FICTIONAL</span><button className="text-button" onClick={() => settings.current?.showModal()} aria-label="Change winter test scenario">{demoScenario.label}<ChevronDown size={12} aria-hidden="true" /></button></div><button className="demo-exit" onClick={() => patch({ mode: 'live' })}>Return to live</button></div>}
       <main id="main-content" tabIndex={-1}>
@@ -273,7 +352,7 @@ export default function App() {
         <div className="date-selector" role="group" aria-label="Ski morning">{dates.map((item, index) => <button key={item.id} className={dateIndex === index ? 'active' : ''} aria-pressed={dateIndex === index} onClick={() => setDateIndex(index)}><span>{item.label}</span><small>{item.shortLabel}</small></button>)}<span className="date-timezone">JST</span></div>
         <div className="forecast-layout">
           <div className="forecast-visual">
-            <Hero snapshot={data.snapshot} resort={resort} elevation={preferences.elevation} loading={data.loading} resortDepth={resortDepth} />
+            <Hero key={resort.id} decision={decision} snapshot={data.error ? null : active} resort={resort} elevation={preferences.elevation} loading={data.loading} resortDepth={resortDepth} />
           </div>
           <div className="forecast-summary">
             <ResortSnowCard
@@ -282,39 +361,47 @@ export default function App() {
               windowLabel={overnightWindow(date.date).label}
               location={forecastLocation}
               confidence={decision?.confidenceLabel}
-            />
+              detail={active ? confidenceDetail(active, preferences.threshold) : undefined}
+              concern={decision && ['borderline', 'unknown'].includes(decision.outlook.status) ? decision.outlook.reason : undefined}
+              delayed={live && !!report.report && feedDelayed(reports.payload)}
+              failed={live && !!reports.failed}
+            >{data.snapshot && <ForecastChange snapshot={data.snapshot} />}</ResortSnowCard>
+            {data.refreshing && <p className="forecast-loading" role="status">Updating forecast…</p>}
+            {morning && <MorningCheck resort={resort} view={report} confirmed={!!personal}
+              blocked={['closed', 'hold'].includes(access?.status ?? '')}
+              automated={access?.status === 'open' && !personal}
+              onCheck={checked => setChecks(old => ({ ...old, [checkKey(resort.id)]: checked ? Date.now() : 0 }))} />}
+            {live && report.report?.undated && <details className="undated"><summary>Station report · year missing</summary>
+              {report.report.station} · {report.report.undated.label} JST · Depth {cm(report.report.undated.depthCm)} cm · 24 h snowfall {cm(report.report.undated.snowfall24hCm)} cm
+            </details>}
             {data.loading && <p className="forecast-loading" role="status">Checking three forecasts…</p>}
-            {data.error && <div className="error-card forecast-error" role="alert"><h2>{preferences.mode === 'demo' ? 'Winter test scenario.' : 'Forecasts couldn’t be loaded.'}</h2><p>{data.error}</p><div className="error-actions"><button className="primary-button" onClick={preferences.mode === 'demo' ? () => settings.current?.showModal() : reload}>{preferences.mode === 'demo' ? 'Change test scenario' : 'Try again'}</button><button className="text-button" onClick={() => patch(preferences.mode === 'demo' ? { mode: 'live' } : { mode: 'demo', demoScenario: 'powder' })}>{preferences.mode === 'demo' ? 'Load live forecasts' : 'Explore the demo'}</button></div></div>}
-            {decision && <section className="verdict" aria-label="Trip recommendation">
-              <div className="verdict-line"><h2>{decision.title}.</h2><Status decision={decision} /></div>
-              <DecisionSignals decision={decision} showReason={false} />
-            </section>}
+            {data.error && <div className="error-card forecast-error" role="alert"><h2>{preferences.mode === 'demo' ? 'Winter test scenario.' : data.snapshot ? 'Refresh failed · showing last forecast' : 'Forecasts couldn’t be loaded.'}</h2><p>{data.error}</p><div className="error-actions"><button className="primary-button" onClick={preferences.mode === 'demo' ? () => settings.current?.showModal() : reload}>{preferences.mode === 'demo' ? 'Change test scenario' : 'Try again'}</button><button className="text-button" onClick={() => patch(preferences.mode === 'demo' ? { mode: 'live' } : { mode: 'demo', demoScenario: 'powder' })}>{preferences.mode === 'demo' ? 'Load live forecasts' : 'Explore the demo'}</button></div></div>}
           </div>
         </div>
         <div className="forecast-tools"><button className="history-button" onClick={() => setHistoryOpen(true)}><ChartNoAxesColumn size={17} aria-hidden="true" /><span>Snowfall history</span><ChevronRight size={15} aria-hidden="true" /></button><button className="history-button" onClick={() => setDepthHistoryOpen(true)}><MountainSnow size={17} aria-hidden="true" /><span>Snow depth history</span><ChevronRight size={15} aria-hidden="true" /></button></div>
         <Evidence snapshot={data.snapshot} resort={resort} elevation={preferences.elevation} setElevation={value => patch({ elevation: value })} refresh={reload} />
-      </> : view === 'favorites' ? <div className="collection-view"><span className="eyebrow">YOUR MOUNTAINS</span><h1>A personal shortlist.</h1><p className="view-intro">Compare your mountains for the same overnight window.</p><div className="date-selector" role="group" aria-label="Favorite ski morning">{dates.map((item, index) => <button key={item.id} className={dateIndex === index ? 'active' : ''} aria-pressed={dateIndex === index} onClick={() => setDateIndex(index)}><span>{item.label}</span><small>{item.shortLabel}</small></button>)}<span className="date-timezone">JST</span></div><FeatureBoundary name="Favorites comparison"><Suspense fallback={<p className="small muted" role="status">Opening your mountain comparison…</p>}><FavoritesComparison resorts={saved} date={date} elevation={preferences.elevation} mode={preferences.mode} demoScenario={preferences.demoScenario} threshold={preferences.threshold} onSelect={selectResort} onFavorite={toggleFavorite} /></Suspense></FeatureBoundary><button className="primary-button browse-button" onClick={openExplorer}><Search size={15} />Find a resort</button><div className="collection-note"><Heart size={17} /><p>Your favorites stay in this browser, ready for your next snow day.</p></div></div> : <div className="plan-view"><span className="eyebrow">MAKE ROOM FOR A SNOW DAY</span><h1>Pick your powder window.</h1><p className="view-intro">Compare the next two ski mornings at <button className="inline-resort" onClick={openExplorer}>{resort.name}<ChevronDown size={13} /></button></p><div className="plan-preferences"><span>{(preferences.elevation === 'upper' ? resort.upperElevationM : resort.baseElevationM) === null ? 'Resort area' : preferences.elevation === 'upper' ? 'Upper mountain' : 'Base area'} · {preferences.threshold} cm minimum</span><button className="text-button" onClick={() => settings.current?.showModal()}>Adjust</button></div><div className="plan-grid">{dates.map((item, index) => {
-          const itemData = index === dateIndex ? data : alternate;
-          return <PlanCard key={item.id} date={item} snapshot={itemData.snapshot} loading={itemData.loading} error={itemData.error} threshold={preferences.threshold} onSelect={() => { setDateIndex(index); navigate('forecast'); }} />;
-        })}</div><p className="demo-note">{preferences.mode === 'demo' ? 'Illustrative winter data · actual dates, fictional conditions' : 'Both windows use live forecasts. Access needs checking.'}</p><div className="plan-checklist"><h2>Before you set off</h2><a href={resort.officialReportUrl ?? resort.sourceUrl} target="_blank" rel="noreferrer"><MountainSnow size={17} /><span>Check fresh snow and lift access<small>{resort.officialReportUrl ? 'Official resort report' : 'Resort map listing · confirm with the operator'}</small></span><ExternalLink size={14} /></a><p>These cards compare snowfall potential with your preferences. Travel time and road conditions aren’t included yet.</p></div></div>}
+      </> : view === 'favorites' ? <div className="collection-view"><span className="eyebrow">YOUR MOUNTAINS</span><h1>A personal shortlist.</h1><p className="view-intro">Compare your mountains for the same overnight window.</p><div className="date-selector" role="group" aria-label="Favorite ski morning">{dates.map((item, index) => <button key={item.id} className={dateIndex === index ? 'active' : ''} aria-pressed={dateIndex === index} onClick={() => setDateIndex(index)}><span>{item.label}</span><small>{item.shortLabel}</small></button>)}<span className="date-timezone">JST</span></div><FeatureBoundary name="Favorites comparison"><Suspense fallback={<p className="small muted" role="status">Opening your mountain comparison…</p>}>{!catalogue && needsCatalogue ? <p role="status">{catalogueStatus}</p> : <FavoritesComparison decorateSnapshot={decorate} resorts={saved} date={date} elevation={preferences.elevation} mode={preferences.mode} demoScenario={preferences.demoScenario} threshold={preferences.threshold} onSelect={selectResort} onFavorite={toggleFavorite} />}</Suspense></FeatureBoundary><button className="primary-button browse-button" onClick={openExplorer}><Search size={15} />Find a resort</button><div className="collection-note"><Heart size={17} /><p>Your favorites stay in this browser, ready for your next snow day.</p></div></div> : <div className="plan-view"><span className="eyebrow">MAKE ROOM FOR A SNOW DAY</span><h1>Pick your powder window.</h1><p className="view-intro">Compare ski mornings at <button className="inline-resort" onClick={openExplorer}>{resort.name}<ChevronDown size={13} /></button></p><div className="plan-preferences"><span>{(preferences.elevation === 'upper' ? resort.upperElevationM : resort.baseElevationM) === null ? 'Resort area' : preferences.elevation === 'upper' ? 'Upper mountain' : 'Base area'} · {preferences.threshold} cm minimum</span><button className="text-button" onClick={() => settings.current?.showModal()}>Adjust</button></div><div className="plan-grid">{dates.map((item, index) => {
+          const itemData = item === date ? data : item === others[0] ? alternate : third;
+          return <PlanCard key={item.id} date={item} snapshot={itemData.snapshot && decorate(itemData.snapshot)} loading={itemData.loading} error={itemData.error} threshold={preferences.threshold} onSelect={() => { if (itemData.error && live) setRefresh(n => n + 1); setDateIndex(index); navigate('forecast'); }} />;
+        })}</div><p className="demo-note">{preferences.mode === 'demo' ? 'Illustrative winter data · actual dates, fictional conditions' : 'Model forecasts · check access for your date.'}</p><div className="plan-checklist"><h2>Before you set off</h2><a href={resort.officialReportUrl ?? resort.sourceUrl} target="_blank" rel="noreferrer"><MountainSnow size={17} /><span>Check fresh snow and lift access<small>{resort.officialReportUrl ? 'Official resort report' : 'Resort map listing · confirm with the operator'}</small></span><ExternalLink size={14} /></a><p>These cards compare snowfall potential with your preferences. Travel time and road conditions aren’t included yet.</p></div></div>}
       </main>
     </div>
     <div className="mobile-navigation">{nav}</div>
     {historyOpen && <HistoryBoundary onClose={() => setHistoryOpen(false)}><Suspense fallback={<div className="history-chunk-loading" role="status">Opening snowfall history…<button className="text-button" onClick={() => setHistoryOpen(false)}>Cancel</button></div>}><SnowfallHistory resort={resort} elevation={preferences.elevation} onClose={() => setHistoryOpen(false)} /></Suspense></HistoryBoundary>}
     {depthHistoryOpen && <HistoryBoundary onClose={() => setDepthHistoryOpen(false)}><Suspense fallback={<div className="history-chunk-loading" role="status">Opening snow depth history…<button className="text-button" onClick={() => setDepthHistoryOpen(false)}>Cancel</button></div>}><SnowDepthHistory resort={resort} elevation={preferences.elevation} onClose={() => setDepthHistoryOpen(false)} /></Suspense></HistoryBoundary>}
-    <dialog className="app-dialog explorer-dialog" ref={explorer} aria-labelledby="resort-search-title" onClose={() => setExplorerOpen(false)} onClick={closeOnBackdrop}><div className="dialog-header"><div><span className="eyebrow">JAPAN</span><h2 id="resort-search-title">Find your mountain.</h2></div><button className="icon-button" onClick={() => explorer.current?.close()} aria-label="Close resort search"><X size={20} /></button></div>{filterControls}{explorerOpen && <ResortList items={filtered} favorites={preferences.favorites} onSelect={selectResort} onFavorite={toggleFavorite} selectedId={resort.id} empty="No resorts match. Try another name or prefecture." />}<p className="catalogue-note">{RESORTS.length} Japan downhill areas · source build {CATALOGUE_METADATA.sourceBuildAt.slice(0, 10)}. Map coverage and operating status can vary; verify with the resort. Resort examples cover eight starter resorts. Select a fictional test scenario in Preferences to explore other areas, or use live forecasts.</p><p className="catalogue-attribution">Data: <a href="https://openskidata.org/" target="_blank" rel="noreferrer">OpenSkiData</a> / <a href="https://openskimap.org/" target="_blank" rel="noreferrer">OpenSkiMap</a>, <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">© OpenStreetMap contributors</a> (<a href="https://opendatacommons.org/licenses/odbl/1-0/" target="_blank" rel="noreferrer">ODbL</a>), <a href="https://skimap.org/" target="_blank" rel="noreferrer">Skimap.org</a>, <a href="https://whosonfirst.org/docs/licenses/" target="_blank" rel="noreferrer">Who's On First</a>, <a href="https://mapterhorn.com/" target="_blank" rel="noreferrer">© Mapterhorn</a>. <a href={CATALOGUE_METADATA.downloadUrl} target="_blank" rel="noreferrer">Download catalogue</a>.</p></dialog>
+    <dialog className="app-dialog explorer-dialog" ref={explorer} aria-labelledby="resort-search-title" onClose={() => setExplorerOpen(false)} onClick={closeOnBackdrop}><div className="dialog-header"><div><span className="eyebrow">JAPAN</span><h2 id="resort-search-title">Find your mountain.</h2></div><button className="icon-button" onClick={() => explorer.current?.close()} aria-label="Close resort search"><X size={20} /></button></div>{filterControls}{explorerOpen && <ResortList items={filtered} favorites={preferences.favorites} onSelect={selectResort} onFavorite={toggleFavorite} selectedId={resort.id} empty={catalogueStatus || "No resorts match. Try another name or prefecture."} />}{catalogue && <p className="catalogue-note">{RESORTS.length} Japan downhill areas · source build {catalogue.CATALOGUE_METADATA.sourceBuildAt.slice(0, 10)}. Map coverage and operating status can vary; verify with the resort. Resort examples cover eight starter resorts. Select a fictional test scenario in Preferences to explore other areas, or use live forecasts.</p>}<p className="catalogue-attribution">Data: <a href="https://openskidata.org/" target="_blank" rel="noreferrer">OpenSkiData</a> / <a href="https://openskimap.org/" target="_blank" rel="noreferrer">OpenSkiMap</a>, <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noreferrer">© OpenStreetMap contributors</a> (<a href="https://opendatacommons.org/licenses/odbl/1-0/" target="_blank" rel="noreferrer">ODbL</a>), <a href="https://skimap.org/" target="_blank" rel="noreferrer">Skimap.org</a>, <a href="https://whosonfirst.org/docs/licenses/" target="_blank" rel="noreferrer">Who's On First</a>, <a href="https://mapterhorn.com/" target="_blank" rel="noreferrer">© Mapterhorn</a>. {catalogue && <a href={catalogue.CATALOGUE_METADATA.downloadUrl} target="_blank" rel="noreferrer">Download catalogue</a>}.</p></dialog>
     <dialog className="app-dialog settings-dialog" ref={settings} aria-labelledby="preferences-title" onClick={closeOnBackdrop}><div className="dialog-header"><div><span className="eyebrow">MAKE IT YOURS</span><h2 id="preferences-title">Your snow day.</h2></div><button className="icon-button" onClick={() => settings.current?.close()} aria-label="Close preferences"><X size={20} /></button></div>
       <fieldset className="preference-group"><legend>Forecast source</legend><label className={`source-choice ${preferences.mode === 'demo' ? 'selected' : ''}`}><input type="radio" name="source" value="demo" checked={preferences.mode === 'demo'} onChange={() => patch({ mode: 'demo' })} /><span><strong>Winter demo</strong><small>Fictional scenarios for testing powder decisions before winter.</small></span></label><label className={`source-choice ${preferences.mode === 'live' ? 'selected' : ''}`}><input type="radio" name="source" value="live" checked={preferences.mode === 'live'} onChange={() => patch({ mode: 'live' })} /><span><strong>Live model forecasts</strong><small>JMA, ECMWF & GFS via Open-Meteo. Official resort reports require checking.</small></span></label><p className="small muted">Yahoo, tenki.jp and Weathernews feeds aren’t connected yet. Live data requires internet access.</p></fieldset>
       {preferences.mode === 'demo' && <fieldset className="preference-group scenario-settings"><legend>Winter test scenario</legend><label className="sr-only" htmlFor="demo-scenario">Winter test scenario</label><select id="demo-scenario" value={preferences.demoScenario} onChange={event => patch({ demoScenario: normalizeDemoScenario(event.target.value) })}>{DEMO_SCENARIOS.map(scenario => <option key={scenario.id} value={scenario.id}>{scenario.label}</option>)}</select><p className="scenario-description">{demoScenario.description}</p>{preferences.demoScenario === 'rain' && <div className="elevation-switch" role="group" aria-label="Rain scenario elevation">{(['upper', 'base'] as const).map(value => <button key={value} aria-pressed={preferences.elevation === value} onClick={() => patch({ elevation: value })}>{value === 'upper' ? 'Upper · snow' : 'Base · rain'}</button>)}</div>}<p className="small muted">These fictional tests check app behaviour. They do not measure forecast accuracy.</p></fieldset>}
       <fieldset className="preference-group"><legend>Your worthwhile snowfall</legend><div className="threshold-display"><span>Minimum fresh snow</span><strong>{preferences.threshold}<small> cm</small></strong></div><label className="sr-only" htmlFor="snow-threshold">Minimum worthwhile fresh snowfall in centimeters</label><input id="snow-threshold" className="threshold-slider" type="range" min="5" max="50" step="5" value={preferences.threshold} onChange={event => patch({ threshold: Number(event.target.value) })} /><div className="range-labels"><span>5 cm · a little refresh</span><span>50 cm · deep day</span></div></fieldset>
       <fieldset className="preference-group"><legend>Mountain elevation</legend><div className="elevation-switch" role="group" aria-label="Preferred forecast elevation">{(['upper', 'base'] as const).map(value => <button key={value} aria-pressed={preferences.elevation === value} onClick={() => patch({ elevation: value })}>{value === 'upper' ? 'Upper mountain' : 'Base area'}</button>)}</div></fieldset>
-      <button className="primary-button full-width" onClick={() => settings.current?.close()}>Back to the mountains<ChevronRight size={15} /></button><p className="settings-note">Preferences save automatically in this browser.</p>
+      <button className="primary-button full-width" onClick={() => settings.current?.close()}>Back to the mountains<ChevronRight size={15} /></button><p className="settings-note">{sessionOnly ? 'Changes last for this session.' : 'Preferences save automatically in this browser.'}</p>
       <p className="settings-note weather-credits">Weather data by <a href="https://open-meteo.com/" target="_blank" rel="noreferrer">Open-Meteo</a> · <a href="https://creativecommons.org/licenses/by/4.0/" target="_blank" rel="noreferrer">CC BY 4.0</a></p>
       <p className="version-note">Version {appVersion}</p>
     </dialog>
   </div>;
 }
 function PlanCard({ date, snapshot, loading, error, threshold, onSelect }: { date: TripDate; snapshot: WeatherSnapshot | null; loading: boolean; error: string | null; threshold: number; onSelect: () => void }) {
-  const decision = snapshot ? evaluatePowder(snapshot, threshold) : null;
+  const decision = snapshot && !error ? evaluatePowder(snapshot, threshold) : null;
   return <button className="plan-card" onClick={onSelect}><div className="plan-card-top"><div><span className="small muted">{date.shortLabel}</span><h2>{date.label}</h2></div>{decision && <Status decision={decision} />}</div>{loading ? <p className="small muted">Checking model forecasts…</p> : error ? <p className="plan-error">Forecast unavailable. Open this date to retry.</p> : snapshot && decision ? <><div className="plan-snow">{snowRange(snapshot)}<small>cm</small><Snowflake size={24} strokeWidth={1.2} /></div><DecisionSignals decision={decision} compact /></> : <p className="small muted">Select this morning to view forecasts.</p>}<div className="plan-card-footer"><span>Overnight · 18:00–08:00 JST</span><ChevronRight size={15} /></div></button>;
 }

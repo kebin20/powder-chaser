@@ -7,6 +7,8 @@ on:
   schedule:
     # Hourly during the Japan winter; a daily offseason check keeps dates honest.
     - cron: '23 * * 1-5,11,12 *'
+    # Extra attempts at 05:53–10:53 JST during ski season.
+    - cron: '53 20-23,0-1 * 1-5,11,12 *'
     - cron: '23 21 * 6-10 *'
 
 permissions:
@@ -22,13 +24,15 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Check out live source from main
+      - id: live
+        name: Check out live source from main
         uses: actions/checkout@v6
         with:
           ref: main
           path: live-source
           persist-credentials: false
-      - name: Check out staging source from staging
+      - id: staging
+        name: Check out staging source from staging
         uses: actions/checkout@v6
         with:
           ref: staging
@@ -44,36 +48,62 @@ jobs:
             staging-source/package-lock.json
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
+      # Reuse only the tested pair for these exact commits. If evicted, rebuild both.
+      - name: Restore paired app builds for report refresh
+        id: static
+        if: github.event_name == 'schedule'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            live-source/dist
+            staging-source/dist
+          key: powder-app-v1-${{ steps.live.outputs.commit }}-${{ steps.staging.outputs.commit }}
       - name: Install live dependencies
+        if: steps.static.outputs.cache-hit != 'true'
         working-directory: live-source
         run: npm ci
       - name: Check live source
+        if: steps.static.outputs.cache-hit != 'true'
         working-directory: live-source
         run: npm run check
       - name: Test live source
+        if: steps.static.outputs.cache-hit != 'true'
         working-directory: live-source
         run: npm test
       - name: Build live
+        if: steps.static.outputs.cache-hit != 'true'
         working-directory: live-source
         env:
           VITE_APP_ENV: production
           VITE_BASE_PATH: /powder-chaser/
         run: npm run build
       - name: Install staging dependencies
+        if: steps.static.outputs.cache-hit != 'true'
         working-directory: staging-source
         run: npm ci
       - name: Check staging source
+        if: steps.static.outputs.cache-hit != 'true'
         working-directory: staging-source
         run: npm run check
       - name: Test staging source
+        if: steps.static.outputs.cache-hit != 'true'
         working-directory: staging-source
         run: npm test
       - name: Build staging
+        if: steps.static.outputs.cache-hit != 'true'
         working-directory: staging-source
         env:
           VITE_APP_ENV: staging
           VITE_BASE_PATH: /powder-chaser/staging/
         run: npm run build
+      - name: Cache tested apps before collecting time-sensitive reports
+        if: steps.static.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            live-source/dist
+            staging-source/dist
+          key: powder-app-v1-${{ steps.live.outputs.commit }}-${{ steps.staging.outputs.commit }}
       - name: Collect official live resort reports
         working-directory: live-source
         run: |
@@ -83,7 +113,11 @@ jobs:
       - name: Collect official staging resort reports
         working-directory: staging-source
         run: |
-          if [ -f scripts/collect-resort-reports.mjs ]; then
+          if cmp -s scripts/collect-resort-reports.mjs ../live-source/scripts/collect-resort-reports.mjs &&
+             cmp -s scripts/lib/official-report-parsers.mjs ../live-source/scripts/lib/official-report-parsers.mjs; then
+            mkdir -p dist/data
+            cp ../live-source/dist/data/resort-reports.json dist/data/
+          elif [ -f scripts/collect-resort-reports.mjs ]; then
             node scripts/collect-resort-reports.mjs --output dist/data/resort-reports.json
           fi
       - name: Assemble both environments
