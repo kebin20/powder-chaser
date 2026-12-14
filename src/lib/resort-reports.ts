@@ -8,6 +8,7 @@ export type ReportFreshness = 'fresh' | 'stale' | 'unavailable';
 export type ReportOperationsStatus = 'open' | 'partial' | 'hold' | 'closed' | 'unknown';
 
 export interface ResortOperationsReport {
+  terrainOpen?: boolean;
   status: ReportOperationsStatus;
   reportedAt: string | null;
   reportDate: string | null;
@@ -16,6 +17,7 @@ export interface ResortOperationsReport {
 }
 
 export interface ResortReport {
+  undated?: { label: string; depthCm: number | null; snowfall24hCm: number | null };
   sourceName: string;
   sourceUrl: string;
   reportedAt: string | null;
@@ -91,6 +93,7 @@ function operations(value: unknown): ResortOperationsReport | null {
   const status = typeof value.status === 'string' && ['open', 'partial', 'hold', 'closed', 'unknown'].includes(value.status)
     ? value.status as ReportOperationsStatus : 'unknown';
   return {
+    ...(status === "open" && value.terrainOpen === true ? { terrainOpen: true } : {}),
     status, sourceUrl: url, reportedAt: timestamp(value.reportedAt), reportDate: reportDate(value.reportDate),
     details: text(value.details),
   };
@@ -108,7 +111,10 @@ export function parseResortReports(value: unknown): ResortReports {
     const name = text(report.sourceName);
     const url = sourceUrl(report.sourceUrl);
     if (!name || !url) continue;
+    const extra = report.undated;
     reports[id] = {
+      ...(id === 'madarao' && isRecord(extra) && typeof extra.label === 'string' && /^\d{1,2}\/\d{1,2} \d{1,2}:\d{2}$/.test(extra.label)
+        ? { undated: { label: extra.label, depthCm: centimeters(extra.depthCm), snowfall24hCm: centimeters(extra.snowfall24hCm) } } : {}),
       sourceName: name, sourceUrl: url, reportedAt: timestamp(report.reportedAt), reportDate: reportDate(report.reportDate),
       station: text(report.station), snowfall24hCm: centimeters(report.snowfall24hCm), depthCm: centimeters(report.depthCm),
       operations: operations(report.operations), webcamUrl: sourceUrl(report.webcamUrl),

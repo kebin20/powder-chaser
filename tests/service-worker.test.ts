@@ -66,6 +66,18 @@ function worker(scope = 'https://example.com/powder-chaser/') {
 }
 
 describe('release-scoped offline assets', () => {
+  it('does not overwrite the offline home screen when navigating to a report or receiving JSON', async () => {
+    const app = worker();
+    await app.lifecycle('install');
+    app.cache.put.mockClear();
+    expect(await app.request(app.scope + 'data/resort-reports.json', 'document', 'navigate')).toBeNull();
+    app.network.mockResolvedValueOnce(Response.json({ version: 1 }));
+    await app.request(app.scope, 'document', 'navigate');
+    expect(app.cache.put).not.toHaveBeenCalled();
+    app.network.mockRejectedValueOnce(new Error('offline'));
+    expect(await (await app.request(app.scope, 'document', 'navigate'))?.text()).toContain('<script');
+  });
+
   it('precaches compiled illustrations and deferred chunks without duplicate entry URLs', async () => {
     const app = worker();
     await app.lifecycle('install');

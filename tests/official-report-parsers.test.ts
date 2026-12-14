@@ -3,7 +3,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { collectOfficialReports } from '../scripts/collect-resort-reports.mjs';
 import {
   OFFICIAL_REPORT_SOURCES, parseMadaraoSnowReport, parseRusutsuLiftReport, parseRusutsuSnowReport,
-  parseHappoSnowReport, parseNozawaLiftReport,
+  parseHappoSnowReport, parseNozawaLiftReport, parseNisekoSnowReport,
 } from '../scripts/lib/official-report-parsers.mjs';
 import { parseResortReports } from '../src/lib/resort-reports';
 
@@ -16,6 +16,7 @@ const nozawa = fixture('nozawa-lifts.html');
 const NOW = new Date('2026-10-21T03:00:00Z');
 
 function reportResponse(url: string) {
+  if (url === OFFICIAL_REPORT_SOURCES.niseko.sourceUrl) return new Response(fixture('niseko-snow.html'));
   if (url === OFFICIAL_REPORT_SOURCES.rusutsu.sourceUrl) return new Response(rusutsu);
   if (url === OFFICIAL_REPORT_SOURCES.rusutsu.liftDataUrl) return Response.json(lifts);
   if (url === OFFICIAL_REPORT_SOURCES.madarao.sourceUrl) return new Response(madarao);
@@ -28,6 +29,39 @@ function fetcher(fn: (url: string) => Response | Promise<Response>) {
 }
 
 describe('official snow report adapters', () => {
+  it('pins West Mt. when another board appears first and accepts an explicit positive snowfall', () => {
+    const html = rusutsu.replace('--cm', '25cm').replace('--cm', '+3cm')
+      .replace('<li>West Mt.', '<li>East Mt.<ul><li><dt>Snow Accumulation</dt><dd>95cm</dd></li></ul></li><li>West Mt.');
+    expect(parseRusutsuSnowReport(html)).toMatchObject({ depthCm: 25, snowfall24hCm: 3 });
+  });
+
+  it('requires reported open trails in every Rusutsu zone as well as open lifts', () => {
+    const open = [{ stat: 'オープン' }];
+    const board = { ...lifts, lift: [{ stat: '運転中' }], trail: { west: open, east: open, isola: open } };
+    expect(parseRusutsuLiftReport(board).terrainOpen).toBe(true);
+    for (const isola of [[], undefined, [{ stat: 'unknown' }]]) {
+      expect(parseRusutsuLiftReport({ ...board, trail: { ...board.trail, isola } }).terrainOpen).toBeUndefined();
+    }
+  });
+
+  it('separates the Grand Hirafu summit from the base and rejects conflicting readings', () => {
+    const html = fixture('niseko-snow.html');
+    expect(parseNisekoSnowReport(html)).toMatchObject({
+      depthCm: 160, snowfall24hCm: 10, reportedAt: '2026-12-13T23:49:00.000Z',
+    });
+    expect(parseNisekoSnowReport(html.replace('160cm', '3cm')).depthCm).toBeNull();
+    expect(() => parseNisekoSnowReport(html.replace('山頂', '山麓'))).toThrow(/summit/);
+  });
+
+  it('keeps yearless Madarao observations out of dated metrics', () => {
+    const html = madarao.replace('本日のゲレンデ状況', '積雪・気象状況')
+      .replace('<strong>2026-08-17</strong> 9:53 am', '12/14 15:10観測')
+      .replace('<strong>-</strong>', '<strong>25</strong>').replace('<dl>', '飯山市気象観測所（斑尾）<dl>');
+    expect(parseMadaraoSnowReport(html)).toMatchObject({
+      reportedAt: null, depthCm: null, undated: { label: '12/14 15:10', depthCm: 25 },
+    });
+  });
+
   it('preserves the official Rusutsu station/time and missing off-season fields', () => {
     expect(parseRusutsuSnowReport(rusutsu)).toMatchObject({
       sourceName: 'Rusutsu Resort', station: 'West Mt.',
@@ -157,7 +191,7 @@ describe('bounded scheduled report collection', () => {
     expect(payload.reports.nozawa.reportDate).toBeNull();
     expect(payload.reports.nozawa.operations?.reportDate).toBe('2026-05-06');
     expect(parseResortReports(payload)).toEqual(payload);
-    expect(request).toHaveBeenCalledTimes(5);
+    expect(request).toHaveBeenCalledTimes(6);
     for (const [, options] of vi.mocked(request).mock.calls) expect(options).toMatchObject({ redirect: 'error', signal: expect.any(AbortSignal) });
   });
   it('preserves successful lift collection when the snow report request fails', async () => {
@@ -201,7 +235,7 @@ describe('bounded scheduled report collection', () => {
     }) });
     expect(payload.reports.rusutsu.reportedAt).not.toBeNull();
     expect(payload.reports.madarao.reportedAt).not.toBeNull();
-    expect([...attempts.values()]).toEqual([2, 2, 2, 2, 2]);
+    expect([...attempts.values()]).toEqual([2, 2, 2, 2, 2, 2]);
   });
   it('rejects oversized/unrecognized source bodies without publishing page text', async () => {
     const errors: string[] = [];

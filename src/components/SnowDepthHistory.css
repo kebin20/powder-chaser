@@ -44,7 +44,7 @@
 .depth-chart-wrap{margin-top:8px;width:100%;overflow:hidden}
 .depth-chart{display:block;width:100%;height:auto;overflow:visible;touch-action:pan-y;cursor:crosshair}
 .depth-chart-grid line{stroke:#e7eef2;stroke-width:1}
-.depth-chart-grid text,.depth-chart-month text{fill:#708997;font:11px ui-sans-serif,system-ui,sans-serif;font-variant-numeric:tabular-nums}
+.depth-chart-grid text,.depth-chart-month text{fill:#486778;font:var(--axis-size,14px) ui-sans-serif,system-ui,sans-serif;font-variant-numeric:tabular-nums}
 .depth-chart-month line{stroke:#edf2f5;stroke-width:1;stroke-dasharray:2 4}
 .depth-chart path{fill:none;stroke-width:2.4;stroke-linecap:round;stroke-linejoin:round;vector-effect:non-scaling-stroke}
 .depth-chart-inspection{stroke:#526f80;stroke-width:1;stroke-dasharray:4 4;opacity:.65;vector-effect:non-scaling-stroke}
@@ -57,8 +57,8 @@
 .depth-inspector-values{display:flex;justify-content:flex-end;gap:9px 17px;flex-wrap:wrap}
 .depth-inspector-values>div{display:grid;gap:3px;min-width:76px}
 .depth-inspector-values>div>strong{font-size:13px;line-height:1.4;font-variant-numeric:tabular-nums;color:#284756}
-.depth-date-slider{grid-column:1/-1;display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:10px;font-size:9px;color:#708997}
-.depth-date-slider input{min-width:0;width:100%;accent-color:#355f76}
+.depth-date-slider{grid-column:1/-1;display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:10px;font-size:11px;color:#486778}
+.depth-date-slider input{height:44px;margin:0;min-width:0;width:100%;accent-color:#355f76}
 .snow-depth-gap-note{font-size:10px;line-height:1.6;color:#6b8594;margin:9px 2px 0}
 .snow-depth-method{margin-top:17px;border-top:1px solid #dce7ed}
 .snow-depth-method>summary{display:flex;align-items:center;justify-content:space-between;gap:12px;min-height:50px;list-style:none;cursor:pointer;font-size:12px;font-weight:600;color:#355f76}
@@ -91,7 +91,7 @@
  .snow-depth-chart-section{padding:13px 11px 13px}
  .snow-depth-chart-heading h3{font-size:14px}
  .snow-depth-chart-caption{font-size:10px}
- .depth-chart-grid text,.depth-chart-month text{font-size:19px}
+
  .depth-chart-legend{gap:7px 11px}
  .depth-inspector{column-gap:12px}
  .depth-inspector-values{gap:8px 12px}
